@@ -24,8 +24,10 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 300
     steps:
-      - name: Make room on the disk
-        run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+      - name: Make room on the disk, and install Ninja
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          sudo apt-get update -q && sudo apt-get install -y -q ninja-build
 
       - uses: actions/checkout@v4
         with:
@@ -73,7 +75,7 @@ jobs:
         run: |
           SYSROOT=$(echo ~/sdk/sysroots/armv7vehf-neon-*-linux-gnueabi)
           curl -fsSL "$FEED/Packages.gz" | gunzip > Packages
-          for pkg in libasteroidapp6-2 libasteroidapp6-dev extra-cmake-modules; do
+          for pkg in libasteroidapp6-2 libasteroidapp6-dev extra-cmake-modules-dev; do
             file=$(awk -v p="$pkg" '$1 == "Package:" { hit = ($2 == p) } hit && $1 == "Filename:" { print $2; exit }' Packages)
             [ -n "$file" ] || { echo "$pkg is not in the feed"; exit 1; }
             curl -fsSL -o pkg.ipk "$FEED/$file"
@@ -93,11 +95,11 @@ jobs:
           version=$(cat asteroid-maps/patches/COMAPS_VERSION)
           int_version=$(echo "$version" | sed -E 's/^20([0-9]{2})\.([0-9]{2})\.([0-9]{2}).*/\1\2\3/')
           cmake -S asteroid-maps -B build -G Ninja \
-            -DCMAKE_TOOLCHAIN_FILE="$OE_CMAKE_TOOLCHAIN_FILE" \
+            -DCMAKE_TOOLCHAIN_FILE="$CMAKE_TOOLCHAIN_FILE" \
             -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX=/usr \
             -DCOMAPS_DIR="$PWD/comaps" -DOM_VERSION="$version" -DOM_INT_VERSION="$int_version" \
             -DMAKE_IPK=ON
-          cmake --build build
+          cmake --build build --parallel 4
           cd build && cpack
 
       - uses: actions/upload-artifact@v4

@@ -68,11 +68,11 @@ Everything runs in a container, see `tools/host/Containerfile`.
 SDK](https://wiki.asteroidos.org/index.php/Installing_the_SDK). To do the same
 on a PC, prepare the data as above, install the SDK, and add what it lacks to
 its sysroot: `libasteroidapp6-2`, `libasteroidapp6-dev` and
-`extra-cmake-modules` from the AsteroidOS package feed, plus the Boost headers.
+`extra-cmake-modules-dev` from the AsteroidOS package feed, plus the Boost headers.
 The workflow's steps show how. Then:
 
     . /usr/local/oecore-x86_64/environment-setup-armv7vehf-neon-oe-linux-gnueabi
-    cmake -S . -B build/watch -G Ninja -DCMAKE_TOOLCHAIN_FILE=$OE_CMAKE_TOOLCHAIN_FILE \
+    cmake -S . -B build/watch -G Ninja -DCMAKE_TOOLCHAIN_FILE=$CMAKE_TOOLCHAIN_FILE \
         -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX=/usr -DMAKE_IPK=ON \
         -DOM_VERSION=$(cat patches/COMAPS_VERSION) -DOM_INT_VERSION=261107
     cmake --build build/watch

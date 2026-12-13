@@ -92,6 +92,8 @@ if(HOST_BUILD)
 else()
 	find_package(ECM REQUIRED NO_MODULE)
 	find_package(AsteroidApp6 REQUIRED)
+	# Asks for the PC's lrelease the way that also works with the SDK.
+	find_package(Qt6 REQUIRED COMPONENTS LinguistTools)
 	list(APPEND CMAKE_MODULE_PATH ${ECM_MODULE_PATH} ${ASTEROID_MODULE_PATH})
 	include(Asteroid6Translations)
 endif()
