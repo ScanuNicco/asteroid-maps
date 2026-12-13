@@ -1,6 +1,6 @@
-# Builds asteroid-maps_*.ipk with the AsteroidOS SDK. Every run keeps the
-# package as an artifact. A pushed tag that starts with v also publishes it
-# as a GitHub release.
+# Builds asteroid-maps_*.ipk and Qt's geoclue plugin with the AsteroidOS SDK.
+# Every run keeps the packages as an artifact. A pushed tag that starts with v
+# also publishes them as a GitHub release.
 name: Build ipk
 
 on:
@@ -102,13 +102,52 @@ jobs:
           cmake --build build --parallel 4
           cd build && cpack
 
+      # Qt's geoclue plugin, which apps need for a position. It isn't in the
+      # package feed yet, so it's built here and shipped next to Maps. The
+      # version is older than the feed's 1.0-r0, so the feed's replaces it.
+      - name: Build the qtpositioning-geoclue plugin
+        env:
+          PLUGIN_URL: https://github.com/beroset/qtpositioning-geoclue
+          PLUGIN_REV: c701fde6184622a28d3dbf67b8817cc05efcad3d
+        run: |
+          . ~/sdk/environment-setup-armv7vehf-neon-*-linux-gnueabi
+          git clone -q "$PLUGIN_URL.git" qtpositioning-geoclue
+          git -C qtpositioning-geoclue checkout -q "$PLUGIN_REV"
+          cmake -S qtpositioning-geoclue -B build-plugin -G Ninja \
+            -DCMAKE_TOOLCHAIN_FILE="$CMAKE_TOOLCHAIN_FILE" \
+            -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX=/usr
+          cmake --build build-plugin
+          DESTDIR="$PWD/plugin/data" cmake --install build-plugin --strip
+          install -D -m 644 qtpositioning-geoclue/LICENSE plugin/data/usr/share/licenses/qtpositioning-geoclue/LICENSE
+          mkdir -p plugin/control
+          printf '%s\n' \
+            'Package: qtpositioning-geoclue' \
+            'Version: 1.0' \
+            'Architecture: armv7vehf-neon' \
+            'Depends: qtbase, qtpositioning' \
+            'Recommends: geoclue' \
+            'Section: libs' \
+            'Priority: optional' \
+            'License: LGPL-3.0-only' \
+            "Source: $PLUGIN_URL/tree/$PLUGIN_REV" \
+            "Maintainer: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY" \
+            'Description: Geoclue plugin for Qt Positioning' \
+            > plugin/control/control
+          cd plugin
+          echo 2.0 > debian-binary
+          tar -czf control.tar.gz --owner=0 --group=0 -C control .
+          tar -czf data.tar.gz --owner=0 --group=0 -C data .
+          ar rc ../build/qtpositioning-geoclue_1.0_armv7vehf-neon.ipk debian-binary control.tar.gz data.tar.gz
+
       - uses: actions/upload-artifact@v4
         with:
           name: asteroid-maps-ipk
-          path: build/asteroid-maps_*.ipk
+          path: |
+            build/asteroid-maps_*.ipk
+            build/qtpositioning-geoclue_*.ipk
 
       - name: Publish a release
         if: startsWith(github.ref, 'refs/tags/v')
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release create "$GITHUB_REF_NAME" build/asteroid-maps_*.ipk --repo "$GITHUB_REPOSITORY" --generate-notes
+        run: gh release create "$GITHUB_REF_NAME" build/asteroid-maps_*.ipk build/qtpositioning-geoclue_*.ipk --repo "$GITHUB_REPOSITORY" --generate-notes

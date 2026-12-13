@@ -25,26 +25,26 @@ The watch needs OpenGL ES 2.0 and Wi-Fi for downloading maps.
 
 To show your position, the watch needs a GPS provider for geoclue and Qt's
 geoclue plugin, `qtpositioning-geoclue`. Many watches have the provider, but
-the AsteroidOS nightlies don't include the plugin yet (as of 12/2026). Until
-they do, Maps and other Qt apps can't get a position, but everything else
-works. Maps installs the plugin automatically once it's in the nightlies. On
-mooneye, the provider also needs [meta-smartwatch PR
-#382](https://github.com/AsteroidOS/meta-smartwatch/pull/382).
+the AsteroidOS nightlies don't include the plugin yet (as of 12/2026), so each
+release comes with a build of it. Without the plugin, Maps and other Qt apps
+can't get a position, but everything else works. On mooneye, the provider also
+needs [meta-smartwatch PR #382](https://github.com/AsteroidOS/meta-smartwatch/pull/382).
 
 ## Install
 
-Download the `.ipk` from [Releases](../../releases), connect the watch over USB
-in SSH mode, and run:
+Download both `.ipk` files from [Releases](../../releases), connect the watch
+over USB in SSH mode, and run:
 
-    scp asteroid-maps_*.ipk root@192.168.2.15:
-    ssh root@192.168.2.15 "opkg install asteroid-maps_*.ipk"
+    scp *.ipk root@192.168.2.15:
+    ssh root@192.168.2.15 "opkg install *.ipk"
 
-In ADB mode, use `adb push asteroid-maps_*.ipk /tmp/` and then
-`adb shell opkg install /tmp/asteroid-maps_*.ipk`.
+In ADB mode, use `adb push *.ipk /tmp/` and then
+`adb shell "opkg install /tmp/*.ipk"`. If your watch already has
+`qtpositioning-geoclue`, you only need `asteroid-maps_*.ipk`.
 
 If opkg reports missing packages, connect the watch to Wi-Fi, run `opkg update`,
-and install again. Then open Maps from the app launcher. To download maps, tap the menu button,
-then Maps → Add maps.
+and install again. Then open Maps from the app launcher. To download maps, tap
+the menu button, then Maps → Add maps.
 
 ## Build
 
@@ -55,7 +55,9 @@ yourself, see [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md).
 ## License
 
 GPL-3.0-or-later. `patches/comaps.patch` changes CoMaps and is under CoMaps' Apache
-License 2.0. Map data © OpenStreetMap contributors, under the ODbL.
+License 2.0. The `qtpositioning-geoclue` package is built from
+[beroset/qtpositioning-geoclue](https://github.com/beroset/qtpositioning-geoclue)
+and is under the LGPL-3.0. Map data © OpenStreetMap contributors, under the ODbL.
 
 AI tools were used to assist in the development of this code.
 [Observation level 2](https://scanuproductions.com/ai_and_software.php)
