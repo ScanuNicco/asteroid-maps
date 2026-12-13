@@ -42,10 +42,10 @@ jobs:
           git apply ../asteroid-maps/patches/comaps.patch
 
       # Map styles, strings, world maps and map icons. The same steps as on a
-      # PC, see README.md, in the same container.
+      # PC, see docs/DEVELOPMENT.md, in the same container.
       - name: Prepare the map data
         run: |
-          docker build -t asteroid-maps-host asteroid-maps/tools/host
+          docker build -t asteroid-maps-host -f asteroid-maps/tools/host/Containerfile asteroid-maps/tools/host
           docker run --rm --user "$(id -u):$(id -g)" -v "$PWD:$PWD" -w "$PWD/asteroid-maps" -e HOME=/tmp -e SKIP_PYTHON_VENV=1 \
             asteroid-maps-host bash -c '
               set -e
