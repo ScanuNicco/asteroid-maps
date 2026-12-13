@@ -1,0 +1,7 @@
+build/
+*.user
+__pycache__/
+# Local only: reference screenshots of another vendor's UI, and helpers tied to one build server.
+/docs/reference/
+/tools/nas-build.sh
+/yocto/

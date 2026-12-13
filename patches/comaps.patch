@@ -1,0 +1,3134 @@
+diff --git a/3party/CMakeLists.txt b/3party/CMakeLists.txt
+index 2146a5f..26c5883 100644
+--- a/3party/CMakeLists.txt
++++ b/3party/CMakeLists.txt
+@@ -69,7 +69,10 @@ add_subdirectory(vulkan_wrapper)
+ 
+ if (PLATFORM_DESKTOP)
+   add_subdirectory(libtess2)
++endif()
+ 
++# Only for dev_sandbox.
++if (PLATFORM_DESKTOP AND NOT SKIP_QT_GUI)
+   set(GLFW_BUILD_DOCS OFF CACHE BOOL "")
+   set(GLFW_BUILD_EXAMPLES OFF CACHE BOOL "")
+   set(GLFW_BUILD_TESTS OFF CACHE BOOL "")
+diff --git a/3party/vulkan_wrapper/CMakeLists.txt b/3party/vulkan_wrapper/CMakeLists.txt
+index 6638f31..dadb7dc 100644
+--- a/3party/vulkan_wrapper/CMakeLists.txt
++++ b/3party/vulkan_wrapper/CMakeLists.txt
+@@ -17,7 +17,7 @@ endif()
+ 
+ target_include_directories(${PROJECT_NAME} PUBLIC .)
+ 
+-if (PLATFORM_LINUX)
++if (PLATFORM_LINUX AND NOT USE_GLES2)
+   target_compile_definitions(${PROJECT_NAME} PRIVATE VK_USE_PLATFORM_XLIB_KHR)
+ endif()
+ 
+diff --git a/cmake/OmimOptions.cmake b/cmake/OmimOptions.cmake
+index c2545e0..4718038 100644
+--- a/cmake/OmimOptions.cmake
++++ b/cmake/OmimOptions.cmake
+@@ -18,6 +18,7 @@ option(USE_LIBFUZZER "Enable LibFuzzer" OFF)
+ option(USE_HEAPPROF "Enable heap profiler" OFF)
+ option(PYBINDINGS "Create makefiles for building python bindings" OFF)
+ option(SKIP_QT_GUI "Skip building of Qt GUI" OFF)
++option(USE_GLES2 "Render with OpenGL ES 2.0 only, for GPUs without ES 3.0" OFF)
+ option(USE_PCH "Use precompiled headers" OFF)
+ option(NJOBS "Number of parallel processes" OFF)
+ option(ENABLE_VULKAN_DIAGNOSTICS "Enable Vulkan diagnostics" OFF)
+diff --git a/libs/coding/bit_streams.hpp b/libs/coding/bit_streams.hpp
+index 3f7c616..a5b7495 100644
+--- a/libs/coding/bit_streams.hpp
++++ b/libs/coding/bit_streams.hpp
+@@ -167,6 +167,32 @@ public:
+     return result;
+   }
+ 
++  // Reads zeros and the first one behind them. Returns the number of zeros.
++  uint8_t ReadZerosAndOne()
++  {
++    uint8_t zeros = 0;
++    while (true)
++    {
++      if (m_bufferedBits == 0)
++      {
++        m_src.Read(&m_buf, 1);
++        m_bufferedBits = CHAR_BIT;
++      }
++      if (m_buf != 0)
++        break;
++      zeros += m_bufferedBits;
++      m_bitsRead += m_bufferedBits;
++      m_bufferedBits = 0;
++    }
++
++    // There's nothing but zeros above the buffered bits.
++    uint8_t const n = __builtin_ctz(m_buf);
++    m_buf = static_cast<uint8_t>(m_buf >> (n + 1));
++    m_bufferedBits -= n + 1;
++    m_bitsRead += n + 1;
++    return zeros + n;
++  }
++
+ #define READ_BYTE(i)                                                                                  \
+   {                                                                                                   \
+     result = result | (static_cast<decltype(result)>(Read(std::min(n, kMinBits))) << (i * kMinBits)); \
+diff --git a/libs/coding/elias_coder.hpp b/libs/coding/elias_coder.hpp
+index ad84e1c..689474f 100644
+--- a/libs/coding/elias_coder.hpp
++++ b/libs/coding/elias_coder.hpp
+@@ -30,10 +30,7 @@ public:
+   template <typename TReader>
+   static uint64_t Decode(BitReader<TReader> & reader)
+   {
+-    uint8_t n = 0;
+-    while (reader.Read(1) == 0)
+-      ++n;
+-
++    uint8_t const n = reader.ReadZerosAndOne();
+     ASSERT_LESS_OR_EQUAL(n, 63, ());
+ 
+     uint64_t const msb = static_cast<uint64_t>(1) << n;
+diff --git a/libs/coding/internal/file_data.cpp b/libs/coding/internal/file_data.cpp
+index 30ed6e7..ab31b0a 100644
+--- a/libs/coding/internal/file_data.cpp
++++ b/libs/coding/internal/file_data.cpp
+@@ -111,6 +111,25 @@ uint64_t FileData::Size() const
+ 
+ void FileData::Read(uint64_t pos, void * p, size_t size)
+ {
++#ifndef OMIM_OS_WINDOWS
++  // Without the detour through stdio's buffer: it's filled again after every seek, for reads that are often smaller.
++  if (m_Op == Op::READ)
++  {
++    auto * to = static_cast<char *>(p);
++    size_t done = 0;
++    while (done < size)
++    {
++      auto const count = pread(fileno(m_File), to + done, size - done, static_cast<off_t>(pos + done));
++      if (count < 0 && errno == EINTR)
++        continue;
++      if (count <= 0)
++        MYTHROW(Reader::ReadException, (GetErrorProlog(), done, pos, size));
++      done += count;
++    }
++    return;
++  }
++#endif
++
+   if (fseek64(m_File, static_cast<off_t>(pos), SEEK_SET))
+     MYTHROW(Reader::ReadException, (GetErrorProlog(), pos));
+ 
+diff --git a/libs/coding/reader.hpp b/libs/coding/reader.hpp
+index a0d4180..772fe8e 100644
+--- a/libs/coding/reader.hpp
++++ b/libs/coding/reader.hpp
+@@ -5,6 +5,7 @@
+ #include "base/assert.hpp"
+ #include "base/exception.hpp"
+ 
++#include <algorithm>
+ #include <cstddef>
+ #include <cstdint>
+ #include <cstring>
+@@ -187,6 +188,68 @@ private:
+ };
+ 
+ /// Source that reads from a reader and holds Reader by value.
++/// Like ReaderSource, for data that's read in small portions from start to end: bits, bytes or numbers. Reading each of
++/// them from a file separately takes longer than decoding it.
++template <typename TReader>
++class BufferedReaderSource
++{
++public:
++  using ReaderType = TReader;
++
++  BufferedReaderSource(TReader const & reader) : m_reader(reader), m_size(reader.Size()) {}
++
++  void Read(void * p, size_t size)
++  {
++    if (size > kBufferSize)
++    {
++      m_reader.Read(m_pos, p, size);
++      Skip(size);
++      return;
++    }
++
++    if (m_pos + size > m_bufferEnd)
++      Fill(size);
++    auto const * from = m_buffer.data() + (m_pos - m_bufferBegin);
++    if (size == 1)
++      *static_cast<uint8_t *>(p) = *from;
++    else
++      memcpy(p, from, size);
++    m_pos += size;
++  }
++
++  void Skip(uint64_t size)
++  {
++    m_pos += size;
++    if (m_pos > m_bufferEnd)
++      m_bufferBegin = m_bufferEnd = m_pos;
++  }
++
++  uint64_t Pos() const { return m_pos; }
++  uint64_t Size() const { return m_size - m_pos; }
++
++private:
++  static size_t constexpr kBufferSize = 16 * 1024;
++
++  void Fill(size_t size)
++  {
++    uint64_t const left = m_size > m_pos ? m_size - m_pos : 0;
++    // At least |size|, to let the reader complain about reading behind the end.
++    auto const count = std::max<uint64_t>(size, std::min<uint64_t>(kBufferSize, left));
++    m_buffer.resize(kBufferSize);
++    m_reader.Read(m_pos, m_buffer.data(), count);
++    m_bufferBegin = m_pos;
++    m_bufferEnd = m_pos + count;
++  }
++
++  TReader m_reader;
++  uint64_t m_size;
++  uint64_t m_pos = 0;
++  // The part of the data that's in |m_buffer|. |m_pos| is always inside or at its end.
++  uint64_t m_bufferBegin = 0;
++  uint64_t m_bufferEnd = 0;
++  std::vector<uint8_t> m_buffer;
++};
++
+ template <typename TReader>
+ class ReaderSource
+ {
+diff --git a/libs/coding/reader_streambuf.cpp b/libs/coding/reader_streambuf.cpp
+index a188165..5f456c0 100644
+--- a/libs/coding/reader_streambuf.cpp
++++ b/libs/coding/reader_streambuf.cpp
+@@ -11,22 +11,13 @@ ReaderStreamBuf::ReaderStreamBuf(std::unique_ptr<Reader> && p) : m_p(std::move(p
+ // Define destructor in .cpp due to using unique_ptr with incomplete type.
+ ReaderStreamBuf::~ReaderStreamBuf() = default;
+ 
+-std::streamsize ReaderStreamBuf::xsgetn(char_type * s, std::streamsize n)
+-{
+-  std::streamsize const count = std::min(n, static_cast<std::streamsize>(m_size - m_pos));
+-  if (count > 0)
+-  {
+-    m_p->Read(m_pos, s, count);
+-    m_pos += count;
+-  }
+-  return count;
+-}
+-
+ ReaderStreamBuf::int_type ReaderStreamBuf::underflow()
+ {
+-  std::streamsize s = xsgetn(m_buf, sizeof(m_buf));
++  auto const s = std::min<uint64_t>(sizeof(m_buf), m_size - m_pos);
+   if (s > 0)
+   {
++    m_p->Read(m_pos, m_buf, s);
++    m_pos += s;
+     setg(m_buf, m_buf, m_buf + s);
+     return traits_type::to_int_type(m_buf[0]);
+   }
+diff --git a/libs/coding/reader_streambuf.hpp b/libs/coding/reader_streambuf.hpp
+index 0846571..c14e15e 100644
+--- a/libs/coding/reader_streambuf.hpp
++++ b/libs/coding/reader_streambuf.hpp
+@@ -22,13 +22,12 @@ public:
+   virtual ~ReaderStreamBuf();
+ 
+ private:
+-  virtual std::streamsize xsgetn(char_type * s, std::streamsize n);
+   virtual int_type underflow();
+ 
+   std::unique_ptr<Reader> m_p;
+   uint64_t m_pos = 0;
+   uint64_t m_size = 0;
+-  char m_buf[1] = {};
++  char m_buf[4096] = {};
+ };
+ 
+ class WriterStreamBuf : public BaseStreamBuf
+diff --git a/libs/drape/CMakeLists.txt b/libs/drape/CMakeLists.txt
+index f52752a..d45f7a6 100644
+--- a/libs/drape/CMakeLists.txt
++++ b/libs/drape/CMakeLists.txt
+@@ -174,7 +174,10 @@ omim_add_library(${PROJECT_NAME} ${SRC})
+ # Do not include glm's CMakeLists.txt, because it's outdated and not necessary.
+ target_include_directories(${PROJECT_NAME} PUBLIC ${OMIM_ROOT}/3party/glm)
+ 
+-if (PLATFORM_LINUX OR PLATFORM_WIN)
++if (USE_GLES2)
++  find_package(OpenGL REQUIRED COMPONENTS EGL GLES2)
++  target_compile_definitions(${PROJECT_NAME} PUBLIC OMIM_GLES2)
++elseif (PLATFORM_LINUX OR PLATFORM_WIN)
+   find_package(OpenGL)
+ endif()
+ 
+@@ -203,7 +206,9 @@ target_link_libraries(${PROJECT_NAME}
+     expat::expat
+     $<$<BOOL:${PLATFORM_MAC}>:-framework\ OpenGL>
+     $<$<BOOL:${PLATFORM_MAC}>:-framework\ Metal>
+-    $<$<BOOL:${PLATFORM_LINUX}>:OpenGL::GL>
++    $<$<BOOL:${USE_GLES2}>:OpenGL::GLES2>
++    $<$<BOOL:${USE_GLES2}>:OpenGL::EGL>
++    $<$<AND:$<BOOL:${PLATFORM_LINUX}>,$<NOT:$<BOOL:${USE_GLES2}>>>:OpenGL::GL>
+     $<$<BOOL:${PLATFORM_WIN}>:OpenGL::GL>
+ )
+ 
+diff --git a/libs/drape/data_buffer.cpp b/libs/drape/data_buffer.cpp
+index 9ecaa95..4871bf4 100644
+--- a/libs/drape/data_buffer.cpp
++++ b/libs/drape/data_buffer.cpp
+@@ -22,7 +22,7 @@ void DataBuffer::MoveToGPU(ref_ptr<GraphicsContext> context, GPUBuffer::Target t
+   uint32_t const currentSize = m_impl->GetCurrentSize();
+ 
+   auto const apiVersion = context->GetApiVersion();
+-  if (apiVersion == dp::ApiVersion::OpenGLES3)
++  if (apiVersion == dp::ApiVersion::OpenGLES2 || apiVersion == dp::ApiVersion::OpenGLES3)
+   {
+     if (currentSize != 0)
+     {
+diff --git a/libs/drape/drape_global.hpp b/libs/drape/drape_global.hpp
+index 61ba457..4b2c508 100644
+--- a/libs/drape/drape_global.hpp
++++ b/libs/drape/drape_global.hpp
+@@ -28,6 +28,7 @@ namespace dp
+ enum class ApiVersion
+ {
+   Invalid = -1,
++  OpenGLES2 = 0,
+   OpenGLES3,
+   Metal,
+   Vulkan
+@@ -106,6 +107,7 @@ inline std::string DebugPrint(dp::ApiVersion apiVersion)
+   switch (apiVersion)
+   {
+   case dp::ApiVersion::Invalid: return "Invalid";
++  case dp::ApiVersion::OpenGLES2: return "OpenGLES2";
+   case dp::ApiVersion::OpenGLES3: return "OpenGLES3";
+   case dp::ApiVersion::Metal: return "Metal";
+   case dp::ApiVersion::Vulkan: return "Vulkan";
+@@ -125,6 +127,9 @@ inline dp::ApiVersion ApiVersionFromString(std::string const & str)
+     return dp::ApiVersion::Vulkan;
+ #endif
+ 
++  if (str == "OpenGLES2")
++    return dp::ApiVersion::OpenGLES2;
++
+   if (str == "OpenGLES3")
+     return dp::ApiVersion::OpenGLES3;
+ 
+diff --git a/libs/drape/framebuffer.cpp b/libs/drape/framebuffer.cpp
+index 70f98e8..1ed1fa4 100644
+--- a/libs/drape/framebuffer.cpp
++++ b/libs/drape/framebuffer.cpp
+@@ -133,7 +133,7 @@ void Framebuffer::SetSize(ref_ptr<dp::GraphicsContext> context, uint32_t width,
+     m_depthStencilRef->SetSize(context, m_width, m_height);
+ 
+   auto const apiVersion = context->GetApiVersion();
+-  if (apiVersion == dp::ApiVersion::OpenGLES3)
++  if (apiVersion == dp::ApiVersion::OpenGLES2 || apiVersion == dp::ApiVersion::OpenGLES3)
+   {
+     glConst depthAttachmentId = 0;
+     glConst stencilAttachmentId = 0;
+diff --git a/libs/drape/gl_extensions_list.cpp b/libs/drape/gl_extensions_list.cpp
+index a616d23..9a5c9ea 100644
+--- a/libs/drape/gl_extensions_list.cpp
++++ b/libs/drape/gl_extensions_list.cpp
+@@ -2,19 +2,80 @@
+ #include "drape/gl_functions.hpp"
+ 
+ #include "base/assert.hpp"
++#include "base/macros.hpp"
+ 
+ #include "std/target_os.hpp"
+ 
+ namespace dp
+ {
+-void GLExtensionsList::Init()
++void GLExtensionsList::Init(dp::ApiVersion apiVersion)
+ {
+-#ifdef OMIM_OS_ANDROID
+-  // NOTE: MapBuffer/MapBufferRange are disabled by performance reasons according to
+-  // https://github.com/organicmaps/organicmaps/commit/d72ab7c8cd8be0eb5a622d9d33ae943b391d5707
++#if defined(OMIM_GLES2)
++  UNUSED_VALUE(apiVersion);
++  CheckExtension(VertexArrayObject, "GL_OES_vertex_array_object");
++  CheckExtension(UintIndices, "GL_OES_element_index_uint");
++  // glBufferSubData is used instead.
+   SetExtension(MapBuffer, false);
++  SetExtension(MapBufferRange, false);
++#elif defined(OMIM_OS_MOBILE)
++  if (apiVersion == dp::ApiVersion::OpenGLES2)
++  {
++#ifdef OMIM_OS_ANDROID
++    SetExtension(VertexArrayObject, false);
++    // On some Android devices glMapBufferRange/glMapBuffer works very slow.
++    // We have to substitute these functions to glBufferData/glBufferSubData.
++    SetExtension(MapBuffer, false);
++    SetExtension(MapBufferRange, false);
++#else
++    CheckExtension(VertexArrayObject, "GL_OES_vertex_array_object");
++    CheckExtension(MapBuffer, "GL_OES_mapbuffer");
++    CheckExtension(MapBufferRange, "GL_EXT_map_buffer_range");
++#endif
++    CheckExtension(UintIndices, "GL_OES_element_index_uint");
++  }
++  else
++  {
++#ifdef OMIM_OS_ANDROID
++    SetExtension(MapBuffer, false);
++    SetExtension(MapBufferRange, false);
++#else
++    SetExtension(MapBuffer, true);
++    SetExtension(MapBufferRange, true);
++#endif
++    SetExtension(VertexArrayObject, true);
++    SetExtension(UintIndices, true);
++  }
++#elif defined(OMIM_OS_LINUX)
++  SetExtension(MapBuffer, true);
++  SetExtension(UintIndices, true);
++  SetExtension(VertexArrayObject, true);
++  SetExtension(MapBufferRange, true);
++#elif defined(OMIM_OS_WINDOWS)
++  SetExtension(MapBuffer, true);
++  SetExtension(UintIndices, true);
++  if (apiVersion == dp::ApiVersion::OpenGLES2)
++  {
++    SetExtension(VertexArrayObject, false);
++    SetExtension(MapBufferRange, false);
++  }
++  else
++  {
++    SetExtension(VertexArrayObject, true);
++    SetExtension(MapBufferRange, true);
++  }
+ #else
+   SetExtension(MapBuffer, true);
++  SetExtension(UintIndices, true);
++  if (apiVersion == dp::ApiVersion::OpenGLES2)
++  {
++    CheckExtension(VertexArrayObject, "GL_APPLE_vertex_array_object");
++    SetExtension(MapBufferRange, false);
++  }
++  else
++  {
++    SetExtension(VertexArrayObject, true);
++    SetExtension(MapBufferRange, true);
++  }
+ #endif
+ }
+ 
+diff --git a/libs/drape/gl_extensions_list.hpp b/libs/drape/gl_extensions_list.hpp
+index 0217983..b93b456 100644
+--- a/libs/drape/gl_extensions_list.hpp
++++ b/libs/drape/gl_extensions_list.hpp
+@@ -1,5 +1,7 @@
+ #pragma once
+ 
++#include "drape/drape_global.hpp"
++
+ #include "base/macros.hpp"
+ 
+ #include <map>
+@@ -12,11 +14,14 @@ class GLExtensionsList
+ public:
+   enum ExtensionName
+   {
++    VertexArrayObject,
+     MapBuffer,
++    UintIndices,
++    MapBufferRange
+   };
+ 
+   GLExtensionsList() = default;
+-  void Init();
++  void Init(dp::ApiVersion apiVersion);
+   bool IsSupported(ExtensionName extName) const;
+ 
+ private:
+diff --git a/libs/drape/gl_functions.cpp b/libs/drape/gl_functions.cpp
+index 6e2e841..8dd33f4 100644
+--- a/libs/drape/gl_functions.cpp
++++ b/libs/drape/gl_functions.cpp
+@@ -235,18 +235,39 @@ void GLFunctions::Init(dp::ApiVersion apiVersion)
+     return;
+ 
+   CurrentApiVersion = apiVersion;
+-  ExtensionsList.Init();
++  ExtensionsList.Init(apiVersion);
+   s_inited = true;
+ 
++/// VAO
+ #if !defined(OMIM_OS_WINDOWS)
+-  // OpenGL ES3 api is the same for all systems, except WINDOWS.
+-  glGenVertexArraysFn = ::glGenVertexArrays;
+-  glBindVertexArrayFn = ::glBindVertexArray;
+-  glDeleteVertexArrayFn = ::glDeleteVertexArrays;
+-  glUnmapBufferFn = ::glUnmapBuffer;
+-  glMapBufferRangeFn = ::glMapBufferRange;
+-  glFlushMappedBufferRangeFn = ::glFlushMappedBufferRange;
+-  glGetStringiFn = ::glGetStringi;
++  if (CurrentApiVersion == dp::ApiVersion::OpenGLES2)
++  {
++#if defined(OMIM_GLES2)
++    // These stay null when GL_OES_vertex_array_object is missing, and GLExtensionsList reports that.
++    glGenVertexArraysFn = reinterpret_cast<TglGenVertexArraysFn>(eglGetProcAddress("glGenVertexArraysOES"));
++    glBindVertexArrayFn = reinterpret_cast<TglBindVertexArrayFn>(eglGetProcAddress("glBindVertexArrayOES"));
++    glDeleteVertexArrayFn = reinterpret_cast<TglDeleteVertexArrayFn>(eglGetProcAddress("glDeleteVertexArraysOES"));
++#else
++    CHECK(false, ("OpenGL ES2 requires a build with USE_GLES2"));
++#endif
++  }
++#if !defined(OMIM_GLES2)
++  else if (CurrentApiVersion == dp::ApiVersion::OpenGLES3)
++  {
++    // OpenGL ES3 api is the same for all systems, except WINDOWS.
++    glGenVertexArraysFn = ::glGenVertexArrays;
++    glBindVertexArrayFn = ::glBindVertexArray;
++    glDeleteVertexArrayFn = ::glDeleteVertexArrays;
++    glUnmapBufferFn = ::glUnmapBuffer;
++    glMapBufferRangeFn = ::glMapBufferRange;
++    glFlushMappedBufferRangeFn = ::glFlushMappedBufferRange;
++    glGetStringiFn = ::glGetStringi;
++  }
++#endif
++  else
++  {
++    CHECK(false, ("Unknown Graphics API"));
++  }
+ 
+   glClearColorFn = LOAD_GL_FUNC(TglClearColorFn, glClearColor);
+   glClearFn = LOAD_GL_FUNC(TglClearFn, glClear);
+@@ -254,9 +275,13 @@ void GLFunctions::Init(dp::ApiVersion apiVersion)
+   glScissorFn = LOAD_GL_FUNC(TglScissorFn, glScissor);
+   glFlushFn = LOAD_GL_FUNC(TglFlushFn, glFlush);
+ #else  // OMIM_OS_WINDOWS
+-  glGenVertexArraysFn = LOAD_GL_FUNC(TglGenVertexArraysFn, glGenVertexArrays);
+-  glBindVertexArrayFn = LOAD_GL_FUNC(TglBindVertexArrayFn, glBindVertexArray);
+-  glDeleteVertexArrayFn = LOAD_GL_FUNC(TglDeleteVertexArrayFn, glDeleteVertexArrays);
++  if (ExtensionsList.IsSupported(dp::GLExtensionsList::VertexArrayObject))
++  {
++    glGenVertexArraysFn = LOAD_GL_FUNC(TglGenVertexArraysFn, glGenVertexArrays);
++    glBindVertexArrayFn = LOAD_GL_FUNC(TglBindVertexArrayFn, glBindVertexArray);
++    glDeleteVertexArrayFn = LOAD_GL_FUNC(TglDeleteVertexArrayFn, glDeleteVertexArrays);
++  }
++  glMapBufferFn = LOAD_GL_FUNC(TglMapBufferFn, glMapBuffer);
+   glUnmapBufferFn = LOAD_GL_FUNC(TglUnmapBufferFn, glUnmapBuffer);
+   glMapBufferRangeFn = LOAD_GL_FUNC(TglMapBufferRangeFn, glMapBufferRange);
+   glFlushMappedBufferRangeFn = LOAD_GL_FUNC(TglFlushMappedBufferRangeFn, glFlushMappedBufferRange);
+@@ -337,7 +362,17 @@ void GLFunctions::Init(dp::ApiVersion apiVersion)
+ 
+ bool GLFunctions::glHasExtension(std::string const & name)
+ {
+-  ASSERT_EQUAL(CurrentApiVersion, dp::ApiVersion::OpenGLES3, ());
++  ASSERT_NOT_EQUAL(CurrentApiVersion, dp::ApiVersion::Invalid, ());
++  if (CurrentApiVersion == dp::ApiVersion::OpenGLES2)
++  {
++    // glGetStringi is not available, so look for a whole word in the space-separated list.
++    char const * extensions = reinterpret_cast<char const *>(::glGetString(GL_EXTENSIONS));
++    GLCHECKCALL();
++    if (extensions == nullptr)
++      return false;
++    return (" " + std::string(extensions) + " ").find(" " + name + " ") != std::string::npos;
++  }
++
+   ASSERT(glGetStringiFn != nullptr, ());
+   GLint n = 0;
+   glGetIntegerv(GL_NUM_EXTENSIONS, &n);
+@@ -352,78 +387,78 @@ bool GLFunctions::glHasExtension(std::string const & name)
+ 
+ void GLFunctions::glClearColor(float r, float g, float b, float a)
+ {
+-  ASSERT_EQUAL(CurrentApiVersion, dp::ApiVersion::OpenGLES3, ());
++  ASSERT_NOT_EQUAL(CurrentApiVersion, dp::ApiVersion::Invalid, ());
+   ASSERT(glClearColorFn != nullptr, ());
+   GLCHECK(glClearColorFn(r, g, b, a));
+ }
+ 
+ void GLFunctions::glClear(uint32_t clearBits)
+ {
+-  ASSERT_EQUAL(CurrentApiVersion, dp::ApiVersion::OpenGLES3, ());
++  ASSERT_NOT_EQUAL(CurrentApiVersion, dp::ApiVersion::Invalid, ());
+   ASSERT(glClearFn != nullptr, ());
+   GLCHECK(glClearFn(clearBits));
+ }
+ 
+ void GLFunctions::glViewport(uint32_t x, uint32_t y, uint32_t w, uint32_t h)
+ {
+-  ASSERT_EQUAL(CurrentApiVersion, dp::ApiVersion::OpenGLES3, ());
++  ASSERT_NOT_EQUAL(CurrentApiVersion, dp::ApiVersion::Invalid, ());
+   ASSERT(glViewportFn != nullptr, ());
+   GLCHECK(glViewportFn(x, y, w, h));
+ }
+ 
+ void GLFunctions::glScissor(uint32_t x, uint32_t y, uint32_t w, uint32_t h)
+ {
+-  ASSERT_EQUAL(CurrentApiVersion, dp::ApiVersion::OpenGLES3, ());
++  ASSERT_NOT_EQUAL(CurrentApiVersion, dp::ApiVersion::Invalid, ());
+   ASSERT(glScissorFn != nullptr, ());
+   GLCHECK(glScissorFn(x, y, w, h));
+ }
+ 
+ void GLFunctions::glFlush()
+ {
+-  ASSERT_EQUAL(CurrentApiVersion, dp::ApiVersion::OpenGLES3, ());
++  ASSERT_NOT_EQUAL(CurrentApiVersion, dp::ApiVersion::Invalid, ());
+   ASSERT(glFlushFn != nullptr, ());
+   GLCHECK(glFlushFn());
+ }
+ 
+ void GLFunctions::glFinish()
+ {
+-  ASSERT_EQUAL(CurrentApiVersion, dp::ApiVersion::OpenGLES3, ());
++  ASSERT_NOT_EQUAL(CurrentApiVersion, dp::ApiVersion::Invalid, ());
+   GLCHECK(::glFinish());
+ }
+ 
+ void GLFunctions::glFrontFace(glConst mode)
+ {
+-  ASSERT_EQUAL(CurrentApiVersion, dp::ApiVersion::OpenGLES3, ());
++  ASSERT_NOT_EQUAL(CurrentApiVersion, dp::ApiVersion::Invalid, ());
+   GLCHECK(::glFrontFace(mode));
+ }
+ 
+ void GLFunctions::glCullFace(glConst face)
+ {
+-  ASSERT_EQUAL(CurrentApiVersion, dp::ApiVersion::OpenGLES3, ());
++  ASSERT_NOT_EQUAL(CurrentApiVersion, dp::ApiVersion::Invalid, ());
+   GLCHECK(::glCullFace(face));
+ }
+ 
+ void GLFunctions::glStencilOpSeparate(glConst face, glConst sfail, glConst dpfail, glConst dppass)
+ {
+-  ASSERT_EQUAL(CurrentApiVersion, dp::ApiVersion::OpenGLES3, ());
++  ASSERT_NOT_EQUAL(CurrentApiVersion, dp::ApiVersion::Invalid, ());
+   GLCHECK(glStencilOpSeparateFn(face, sfail, dpfail, dppass));
+ }
+ 
+ void GLFunctions::glStencilFuncSeparate(glConst face, glConst func, int ref, uint32_t mask)
+ {
+-  ASSERT_EQUAL(CurrentApiVersion, dp::ApiVersion::OpenGLES3, ());
++  ASSERT_NOT_EQUAL(CurrentApiVersion, dp::ApiVersion::Invalid, ());
+   GLCHECK(glStencilFuncSeparateFn(face, func, ref, mask));
+ }
+ 
+ void GLFunctions::glPixelStore(glConst name, uint32_t value)
+ {
+-  ASSERT_EQUAL(CurrentApiVersion, dp::ApiVersion::OpenGLES3, ());
++  ASSERT_NOT_EQUAL(CurrentApiVersion, dp::ApiVersion::Invalid, ());
+   GLCHECK(::glPixelStorei(name, value));
+ }
+ 
+ int32_t GLFunctions::glGetInteger(glConst pname)
+ {
+-  ASSERT_EQUAL(CurrentApiVersion, dp::ApiVersion::OpenGLES3, ());
++  ASSERT_NOT_EQUAL(CurrentApiVersion, dp::ApiVersion::Invalid, ());
+   GLint value;
+   GLCHECK(::glGetIntegerv(pname, &value));
+   return (int32_t)value;
+@@ -431,7 +466,7 @@ int32_t GLFunctions::glGetInteger(glConst pname)
+ 
+ std::string GLFunctions::glGetString(glConst pname)
+ {
+-  ASSERT_EQUAL(CurrentApiVersion, dp::ApiVersion::OpenGLES3, ());
++  ASSERT_NOT_EQUAL(CurrentApiVersion, dp::ApiVersion::Invalid, ());
+   char const * str = reinterpret_cast<char const *>(::glGetString(pname));
+   GLCHECKCALL();
+   if (str == nullptr)
+@@ -442,7 +477,7 @@ std::string GLFunctions::glGetString(glConst pname)
+ 
+ int32_t GLFunctions::glGetMaxLineWidth()
+ {
+-  ASSERT_EQUAL(CurrentApiVersion, dp::ApiVersion::OpenGLES3, ());
++  ASSERT_NOT_EQUAL(CurrentApiVersion, dp::ApiVersion::Invalid, ());
+   GLint range[2];
+   GLCHECK(::glGetIntegerv(GL_ALIASED_LINE_WIDTH_RANGE, range));
+   return std::max(range[0], range[1]);
+@@ -450,7 +485,7 @@ int32_t GLFunctions::glGetMaxLineWidth()
+ 
+ int32_t GLFunctions::glGetBufferParameter(glConst target, glConst name)
+ {
+-  ASSERT_EQUAL(CurrentApiVersion, dp::ApiVersion::OpenGLES3, ());
++  ASSERT_NOT_EQUAL(CurrentApiVersion, dp::ApiVersion::Invalid, ());
+   GLint result;
+   ASSERT(glGetBufferParameterFn != nullptr, ());
+   GLCHECK(glGetBufferParameterFn(target, name, &result));
+@@ -459,19 +494,19 @@ int32_t GLFunctions::glGetBufferParameter(glConst target, glConst name)
+ 
+ void GLFunctions::glEnable(glConst mode)
+ {
+-  ASSERT_EQUAL(CurrentApiVersion, dp::ApiVersion::OpenGLES3, ());
++  ASSERT_NOT_EQUAL(CurrentApiVersion, dp::ApiVersion::Invalid, ());
+   GLCHECK(::glEnable(mode));
+ }
+ 
+ void GLFunctions::glDisable(glConst mode)
+ {
+-  ASSERT_EQUAL(CurrentApiVersion, dp::ApiVersion::OpenGLES3, ());
++  ASSERT_NOT_EQUAL(CurrentApiVersion, dp::ApiVersion::Invalid, ());
+   GLCHECK(::glDisable(mode));
+ }
+ 
+ void GLFunctions::glClearDepthValue(double depth)
+ {
+-  ASSERT_EQUAL(CurrentApiVersion, dp::ApiVersion::OpenGLES3, ());
++  ASSERT_NOT_EQUAL(CurrentApiVersion, dp::ApiVersion::Invalid, ());
+ #if defined(OMIM_OS_IPHONE) || defined(OMIM_OS_ANDROID) || defined(OMIM_OS_LINUX)
+   GLCHECK(::glClearDepthf(static_cast<GLclampf>(depth)));
+ #else
+@@ -481,32 +516,32 @@ void GLFunctions::glClearDepthValue(double depth)
+ 
+ void GLFunctions::glDepthMask(bool needWriteToDepthBuffer)
+ {
+-  ASSERT_EQUAL(CurrentApiVersion, dp::ApiVersion::OpenGLES3, ());
++  ASSERT_NOT_EQUAL(CurrentApiVersion, dp::ApiVersion::Invalid, ());
+   GLCHECK(::glDepthMask(convert(needWriteToDepthBuffer)));
+ }
+ 
+ void GLFunctions::glDepthFunc(glConst depthFunc)
+ {
+-  ASSERT_EQUAL(CurrentApiVersion, dp::ApiVersion::OpenGLES3, ());
++  ASSERT_NOT_EQUAL(CurrentApiVersion, dp::ApiVersion::Invalid, ());
+   GLCHECK(::glDepthFunc(depthFunc));
+ }
+ 
+ void GLFunctions::glBlendEquation(glConst function)
+ {
+-  ASSERT_EQUAL(CurrentApiVersion, dp::ApiVersion::OpenGLES3, ());
++  ASSERT_NOT_EQUAL(CurrentApiVersion, dp::ApiVersion::Invalid, ());
+   ASSERT(glBlendEquationFn != nullptr, ());
+   GLCHECK(glBlendEquationFn(function));
+ }
+ 
+ void GLFunctions::glBlendFunc(glConst srcFactor, glConst dstFactor)
+ {
+-  ASSERT_EQUAL(CurrentApiVersion, dp::ApiVersion::OpenGLES3, ());
++  ASSERT_NOT_EQUAL(CurrentApiVersion, dp::ApiVersion::Invalid, ());
+   GLCHECK(::glBlendFunc(srcFactor, dstFactor));
+ }
+ 
+ bool GLFunctions::CanEnableDebugMessages()
+ {
+-  ASSERT_EQUAL(CurrentApiVersion, dp::ApiVersion::OpenGLES3, ());
++  ASSERT_NOT_EQUAL(CurrentApiVersion, dp::ApiVersion::Invalid, ());
+   if (glDebugMessageCallbackFn == nullptr)
+     return false;
+   if (glDebugMessageControlFn == nullptr)
+@@ -518,7 +553,7 @@ bool GLFunctions::CanEnableDebugMessages()
+ 
+ void GLFunctions::glDebugMessageCallback(TglDebugProc messageCallback, void * userParam)
+ {
+-  ASSERT_EQUAL(CurrentApiVersion, dp::ApiVersion::OpenGLES3, ());
++  ASSERT_NOT_EQUAL(CurrentApiVersion, dp::ApiVersion::Invalid, ());
+   ASSERT(glDebugMessageCallbackFn != nullptr, ());
+   GLCHECK(glDebugMessageCallbackFn(reinterpret_cast<GLDEBUGPROC>(messageCallback), userParam));
+ }
+@@ -526,14 +561,14 @@ void GLFunctions::glDebugMessageCallback(TglDebugProc messageCallback, void * us
+ void GLFunctions::glDebugMessageControl(glConst source, glConst type, glConst severity, int32_t count,
+                                         uint32_t const * ids, uint8_t enabled)
+ {
+-  ASSERT_EQUAL(CurrentApiVersion, dp::ApiVersion::OpenGLES3, ());
++  ASSERT_NOT_EQUAL(CurrentApiVersion, dp::ApiVersion::Invalid, ());
+   ASSERT(glDebugMessageControlFn != nullptr, ());
+   GLCHECK(glDebugMessageControlFn(source, type, severity, count, ids, enabled));
+ }
+ 
+ uint32_t GLFunctions::glGenVertexArray()
+ {
+-  ASSERT_EQUAL(CurrentApiVersion, dp::ApiVersion::OpenGLES3, ());
++  ASSERT_NOT_EQUAL(CurrentApiVersion, dp::ApiVersion::Invalid, ());
+   ASSERT(glGenVertexArraysFn != nullptr, ());
+   GLuint result = std::numeric_limits<GLuint>::max();
+   GLCHECK(glGenVertexArraysFn(1, &result));
+@@ -542,21 +577,21 @@ uint32_t GLFunctions::glGenVertexArray()
+ 
+ void GLFunctions::glBindVertexArray(uint32_t vao)
+ {
+-  ASSERT_EQUAL(CurrentApiVersion, dp::ApiVersion::OpenGLES3, ());
++  ASSERT_NOT_EQUAL(CurrentApiVersion, dp::ApiVersion::Invalid, ());
+   ASSERT(glBindVertexArrayFn != nullptr, ());
+   GLCHECK(glBindVertexArrayFn(vao));
+ }
+ 
+ void GLFunctions::glDeleteVertexArray(uint32_t vao)
+ {
+-  ASSERT_EQUAL(CurrentApiVersion, dp::ApiVersion::OpenGLES3, ());
++  ASSERT_NOT_EQUAL(CurrentApiVersion, dp::ApiVersion::Invalid, ());
+   ASSERT(glDeleteVertexArrayFn != nullptr, ());
+   GLCHECK(glDeleteVertexArrayFn(1, &vao));
+ }
+ 
+ uint32_t GLFunctions::glGenBuffer()
+ {
+-  ASSERT_EQUAL(CurrentApiVersion, dp::ApiVersion::OpenGLES3, ());
++  ASSERT_NOT_EQUAL(CurrentApiVersion, dp::ApiVersion::Invalid, ());
+   ASSERT(glGenBuffersFn != nullptr, ());
+   GLuint result = std::numeric_limits<GLuint>::max();
+   GLCHECK(glGenBuffersFn(1, &result));
+@@ -565,7 +600,7 @@ uint32_t GLFunctions::glGenBuffer()
+ 
+ void GLFunctions::glBindBuffer(uint32_t vbo, uint32_t target)
+ {
+-  ASSERT_EQUAL(CurrentApiVersion, dp::ApiVersion::OpenGLES3, ());
++  ASSERT_NOT_EQUAL(CurrentApiVersion, dp::ApiVersion::Invalid, ());
+   ASSERT(glBindBufferFn != nullptr, ());
+ #ifdef DEBUG
+   std::lock_guard<std::mutex> guard(g_boundBuffersMutex);
+@@ -576,7 +611,7 @@ void GLFunctions::glBindBuffer(uint32_t vbo, uint32_t target)
+ 
+ void GLFunctions::glDeleteBuffer(uint32_t vbo)
+ {
+-  ASSERT_EQUAL(CurrentApiVersion, dp::ApiVersion::OpenGLES3, ());
++  ASSERT_NOT_EQUAL(CurrentApiVersion, dp::ApiVersion::Invalid, ());
+   ASSERT(glDeleteBuffersFn != nullptr, ());
+ #ifdef DEBUG
+   std::lock_guard<std::mutex> guard(g_boundBuffersMutex);
+@@ -588,21 +623,21 @@ void GLFunctions::glDeleteBuffer(uint32_t vbo)
+ 
+ void GLFunctions::glBufferData(glConst target, uint32_t size, void const * data, glConst usage)
+ {
+-  ASSERT_EQUAL(CurrentApiVersion, dp::ApiVersion::OpenGLES3, ());
++  ASSERT_NOT_EQUAL(CurrentApiVersion, dp::ApiVersion::Invalid, ());
+   ASSERT(glBufferDataFn != nullptr, ());
+   GLCHECK(glBufferDataFn(target, size, data, usage));
+ }
+ 
+ void GLFunctions::glBufferSubData(glConst target, uint32_t size, void const * data, uint32_t offset)
+ {
+-  ASSERT_EQUAL(CurrentApiVersion, dp::ApiVersion::OpenGLES3, ());
++  ASSERT_NOT_EQUAL(CurrentApiVersion, dp::ApiVersion::Invalid, ());
+   ASSERT(glBufferSubDataFn != nullptr, ());
+   GLCHECK(glBufferSubDataFn(target, offset, size, data));
+ }
+ 
+ void * GLFunctions::glMapBuffer(glConst target, glConst access)
+ {
+-  ASSERT_EQUAL(CurrentApiVersion, dp::ApiVersion::OpenGLES3, ());
++  ASSERT_NOT_EQUAL(CurrentApiVersion, dp::ApiVersion::Invalid, ());
+   ASSERT(glMapBufferFn != nullptr, ());
+   void * result = glMapBufferFn(target, access);
+   GLCHECKCALL();
+@@ -611,7 +646,7 @@ void * GLFunctions::glMapBuffer(glConst target, glConst access)
+ 
+ void GLFunctions::glUnmapBuffer(glConst target)
+ {
+-  ASSERT_EQUAL(CurrentApiVersion, dp::ApiVersion::OpenGLES3, ());
++  ASSERT_NOT_EQUAL(CurrentApiVersion, dp::ApiVersion::Invalid, ());
+   ASSERT(glUnmapBufferFn != nullptr, ());
+   VERIFY(glUnmapBufferFn(target) == GL_TRUE, ());
+   GLCHECKCALL();
+@@ -619,7 +654,7 @@ void GLFunctions::glUnmapBuffer(glConst target)
+ 
+ void * GLFunctions::glMapBufferRange(glConst target, uint32_t offset, uint32_t length, glConst access)
+ {
+-  ASSERT_EQUAL(CurrentApiVersion, dp::ApiVersion::OpenGLES3, ());
++  ASSERT_NOT_EQUAL(CurrentApiVersion, dp::ApiVersion::Invalid, ());
+   ASSERT(glMapBufferRangeFn != nullptr, ());
+   void * result = glMapBufferRangeFn(target, offset, length, access);
+   GLCHECKCALL();
+@@ -628,14 +663,14 @@ void * GLFunctions::glMapBufferRange(glConst target, uint32_t offset, uint32_t l
+ 
+ void GLFunctions::glFlushMappedBufferRange(glConst target, uint32_t offset, uint32_t length)
+ {
+-  ASSERT_EQUAL(CurrentApiVersion, dp::ApiVersion::OpenGLES3, ());
++  ASSERT_NOT_EQUAL(CurrentApiVersion, dp::ApiVersion::Invalid, ());
+   ASSERT(glFlushMappedBufferRangeFn != nullptr, ());
+   GLCHECK(glFlushMappedBufferRangeFn(target, offset, length));
+ }
+ 
+ uint32_t GLFunctions::glCreateShader(glConst type)
+ {
+-  ASSERT_EQUAL(CurrentApiVersion, dp::ApiVersion::OpenGLES3, ());
++  ASSERT_NOT_EQUAL(CurrentApiVersion, dp::ApiVersion::Invalid, ());
+   ASSERT(glCreateShaderFn != nullptr, ());
+   GLuint result = glCreateShaderFn(type);
+   GLCHECKCALL();
+@@ -644,7 +679,7 @@ uint32_t GLFunctions::glCreateShader(glConst type)
+ 
+ void GLFunctions::glShaderSource(uint32_t shaderID, std::string const & src, std::string const & defines)
+ {
+-  ASSERT_EQUAL(CurrentApiVersion, dp::ApiVersion::OpenGLES3, ());
++  ASSERT_NOT_EQUAL(CurrentApiVersion, dp::ApiVersion::Invalid, ());
+   ASSERT(glShaderSourceFn != nullptr, ());
+ 
+   std::string fullSrc;
+@@ -667,7 +702,7 @@ void GLFunctions::glShaderSource(uint32_t shaderID, std::string const & src, std
+ 
+ bool GLFunctions::glCompileShader(uint32_t shaderID, std::string & errorLog)
+ {
+-  ASSERT_EQUAL(CurrentApiVersion, dp::ApiVersion::OpenGLES3, ());
++  ASSERT_NOT_EQUAL(CurrentApiVersion, dp::ApiVersion::Invalid, ());
+   ASSERT(glCompileShaderFn != nullptr, ());
+   ASSERT(glGetShaderivFn != nullptr, ());
+   ASSERT(glGetShaderInfoLogFn != nullptr, ());
+@@ -687,14 +722,14 @@ bool GLFunctions::glCompileShader(uint32_t shaderID, std::string & errorLog)
+ 
+ void GLFunctions::glDeleteShader(uint32_t shaderID)
+ {
+-  ASSERT_EQUAL(CurrentApiVersion, dp::ApiVersion::OpenGLES3, ());
++  ASSERT_NOT_EQUAL(CurrentApiVersion, dp::ApiVersion::Invalid, ());
+   ASSERT(glDeleteShaderFn != nullptr, ());
+   GLCHECK(glDeleteBuffersFn(1, &shaderID));
+ }
+ 
+ uint32_t GLFunctions::glCreateProgram()
+ {
+-  ASSERT_EQUAL(CurrentApiVersion, dp::ApiVersion::OpenGLES3, ());
++  ASSERT_NOT_EQUAL(CurrentApiVersion, dp::ApiVersion::Invalid, ());
+   ASSERT(glCreateProgramFn != nullptr, ());
+   GLuint result = glCreateProgramFn();
+   GLCHECKCALL();
+@@ -703,21 +738,21 @@ uint32_t GLFunctions::glCreateProgram()
+ 
+ void GLFunctions::glAttachShader(uint32_t programID, uint32_t shaderID)
+ {
+-  ASSERT_EQUAL(CurrentApiVersion, dp::ApiVersion::OpenGLES3, ());
++  ASSERT_NOT_EQUAL(CurrentApiVersion, dp::ApiVersion::Invalid, ());
+   ASSERT(glAttachShaderFn != nullptr, ());
+   GLCHECK(glAttachShaderFn(programID, shaderID));
+ }
+ 
+ void GLFunctions::glDetachShader(uint32_t programID, uint32_t shaderID)
+ {
+-  ASSERT_EQUAL(CurrentApiVersion, dp::ApiVersion::OpenGLES3, ());
++  ASSERT_NOT_EQUAL(CurrentApiVersion, dp::ApiVersion::Invalid, ());
+   ASSERT(glDetachShaderFn != nullptr, ());
+   GLCHECK(glDetachShaderFn(programID, shaderID));
+ }
+ 
+ bool GLFunctions::glLinkProgram(uint32_t programID, std::string & errorLog)
+ {
+-  ASSERT_EQUAL(CurrentApiVersion, dp::ApiVersion::OpenGLES3, ());
++  ASSERT_NOT_EQUAL(CurrentApiVersion, dp::ApiVersion::Invalid, ());
+   ASSERT(glLinkProgramFn != nullptr, ());
+   ASSERT(glGetProgramivFn != nullptr, ());
+   ASSERT(glGetProgramInfoLogFn != nullptr, ());
+@@ -738,21 +773,21 @@ bool GLFunctions::glLinkProgram(uint32_t programID, std::string & errorLog)
+ 
+ void GLFunctions::glDeleteProgram(uint32_t programID)
+ {
+-  ASSERT_EQUAL(CurrentApiVersion, dp::ApiVersion::OpenGLES3, ());
++  ASSERT_NOT_EQUAL(CurrentApiVersion, dp::ApiVersion::Invalid, ());
+   ASSERT(glDeleteProgramFn != nullptr, ());
+   GLCHECK(glDeleteProgramFn(programID));
+ }
+ 
+ void GLFunctions::glUseProgram(uint32_t programID)
+ {
+-  ASSERT_EQUAL(CurrentApiVersion, dp::ApiVersion::OpenGLES3, ());
++  ASSERT_NOT_EQUAL(CurrentApiVersion, dp::ApiVersion::Invalid, ());
+   ASSERT(glUseProgramFn != nullptr, ());
+   GLCHECK(glUseProgramFn(programID));
+ }
+ 
+ int8_t GLFunctions::glGetAttribLocation(uint32_t programID, std::string const & name)
+ {
+-  ASSERT_EQUAL(CurrentApiVersion, dp::ApiVersion::OpenGLES3, ());
++  ASSERT_NOT_EQUAL(CurrentApiVersion, dp::ApiVersion::Invalid, ());
+   ASSERT(glGetAttribLocationFn != nullptr, ());
+   int result = glGetAttribLocationFn(programID, name.c_str());
+   GLCHECKCALL();
+@@ -762,14 +797,14 @@ int8_t GLFunctions::glGetAttribLocation(uint32_t programID, std::string const &
+ 
+ void GLFunctions::glBindAttribLocation(uint32_t programID, uint8_t index, std::string const & name)
+ {
+-  ASSERT_EQUAL(CurrentApiVersion, dp::ApiVersion::OpenGLES3, ());
++  ASSERT_NOT_EQUAL(CurrentApiVersion, dp::ApiVersion::Invalid, ());
+   ASSERT(glBindAttribLocationFn != nullptr, ());
+   GLCHECK(glBindAttribLocationFn(programID, index, name.c_str()));
+ }
+ 
+ void GLFunctions::glEnableVertexAttribute(int attributeLocation)
+ {
+-  ASSERT_EQUAL(CurrentApiVersion, dp::ApiVersion::OpenGLES3, ());
++  ASSERT_NOT_EQUAL(CurrentApiVersion, dp::ApiVersion::Invalid, ());
+   ASSERT(glEnableVertexAttributeFn != nullptr, ());
+   GLCHECK(glEnableVertexAttributeFn(attributeLocation));
+ }
+@@ -777,7 +812,7 @@ void GLFunctions::glEnableVertexAttribute(int attributeLocation)
+ void GLFunctions::glVertexAttributePointer(int attrLocation, uint32_t count, glConst type, bool needNormalize,
+                                            uint32_t stride, uint32_t offset)
+ {
+-  ASSERT_EQUAL(CurrentApiVersion, dp::ApiVersion::OpenGLES3, ());
++  ASSERT_NOT_EQUAL(CurrentApiVersion, dp::ApiVersion::Invalid, ());
+   ASSERT(glVertexAttributePointerFn != nullptr, ());
+   GLCHECK(glVertexAttributePointerFn(attrLocation, count, type, convert(needNormalize), stride,
+                                      reinterpret_cast<void *>(offset)));
+@@ -786,7 +821,7 @@ void GLFunctions::glVertexAttributePointer(int attrLocation, uint32_t count, glC
+ void GLFunctions::glGetActiveUniform(uint32_t programID, uint32_t uniformIndex, int32_t * uniformSize, glConst * type,
+                                      std::string & name)
+ {
+-  ASSERT_EQUAL(CurrentApiVersion, dp::ApiVersion::OpenGLES3, ());
++  ASSERT_NOT_EQUAL(CurrentApiVersion, dp::ApiVersion::Invalid, ());
+   ASSERT(glGetActiveUniformFn != nullptr, ());
+   GLchar buff[256];
+   GLCHECK(glGetActiveUniformFn(programID, uniformIndex, ARRAY_SIZE(buff), nullptr, uniformSize, type, buff));
+@@ -795,7 +830,7 @@ void GLFunctions::glGetActiveUniform(uint32_t programID, uint32_t uniformIndex,
+ 
+ int8_t GLFunctions::glGetUniformLocation(uint32_t programID, std::string const & name)
+ {
+-  ASSERT_EQUAL(CurrentApiVersion, dp::ApiVersion::OpenGLES3, ());
++  ASSERT_NOT_EQUAL(CurrentApiVersion, dp::ApiVersion::Invalid, ());
+   ASSERT(glGetUniformLocationFn != nullptr, ());
+   int result = glGetUniformLocationFn(programID, name.c_str());
+   GLCHECKCALL();
+@@ -805,7 +840,7 @@ int8_t GLFunctions::glGetUniformLocation(uint32_t programID, std::string const &
+ 
+ void GLFunctions::glUniformValuei(int8_t location, int32_t v)
+ {
+-  ASSERT_EQUAL(CurrentApiVersion, dp::ApiVersion::OpenGLES3, ());
++  ASSERT_NOT_EQUAL(CurrentApiVersion, dp::ApiVersion::Invalid, ());
+   ASSERT(glUniform1iFn != nullptr, ());
+   ASSERT(location != -1, ());
+   GLCHECK(glUniform1iFn(location, v));
+@@ -813,7 +848,7 @@ void GLFunctions::glUniformValuei(int8_t location, int32_t v)
+ 
+ void GLFunctions::glUniformValuei(int8_t location, int32_t v1, int32_t v2)
+ {
+-  ASSERT_EQUAL(CurrentApiVersion, dp::ApiVersion::OpenGLES3, ());
++  ASSERT_NOT_EQUAL(CurrentApiVersion, dp::ApiVersion::Invalid, ());
+   ASSERT(glUniform2iFn != nullptr, ());
+   ASSERT(location != -1, ());
+   GLCHECK(glUniform2iFn(location, v1, v2));
+@@ -821,7 +856,7 @@ void GLFunctions::glUniformValuei(int8_t location, int32_t v1, int32_t v2)
+ 
+ void GLFunctions::glUniformValuei(int8_t location, int32_t v1, int32_t v2, int32_t v3)
+ {
+-  ASSERT_EQUAL(CurrentApiVersion, dp::ApiVersion::OpenGLES3, ());
++  ASSERT_NOT_EQUAL(CurrentApiVersion, dp::ApiVersion::Invalid, ());
+   ASSERT(glUniform3iFn != nullptr, ());
+   ASSERT(location != -1, ());
+   GLCHECK(glUniform3iFn(location, v1, v2, v3));
+@@ -829,7 +864,7 @@ void GLFunctions::glUniformValuei(int8_t location, int32_t v1, int32_t v2, int32
+ 
+ void GLFunctions::glUniformValuei(int8_t location, int32_t v1, int32_t v2, int32_t v3, int32_t v4)
+ {
+-  ASSERT_EQUAL(CurrentApiVersion, dp::ApiVersion::OpenGLES3, ());
++  ASSERT_NOT_EQUAL(CurrentApiVersion, dp::ApiVersion::Invalid, ());
+   ASSERT(glUniform4iFn != nullptr, ());
+   ASSERT(location != -1, ());
+   GLCHECK(glUniform4iFn(location, v1, v2, v3, v4));
+@@ -837,7 +872,7 @@ void GLFunctions::glUniformValuei(int8_t location, int32_t v1, int32_t v2, int32
+ 
+ void GLFunctions::glUniformValueiv(int8_t location, int32_t * v, uint32_t size)
+ {
+-  ASSERT_EQUAL(CurrentApiVersion, dp::ApiVersion::OpenGLES3, ());
++  ASSERT_NOT_EQUAL(CurrentApiVersion, dp::ApiVersion::Invalid, ());
+   ASSERT(glUniform1ivFn != nullptr, ());
+   ASSERT(location != -1, ());
+   GLCHECK(glUniform1ivFn(location, size, v));
+@@ -845,7 +880,7 @@ void GLFunctions::glUniformValueiv(int8_t location, int32_t * v, uint32_t size)
+ 
+ void GLFunctions::glUniformValuef(int8_t location, float v)
+ {
+-  ASSERT_EQUAL(CurrentApiVersion, dp::ApiVersion::OpenGLES3, ());
++  ASSERT_NOT_EQUAL(CurrentApiVersion, dp::ApiVersion::Invalid, ());
+   ASSERT(glUniform1fFn != nullptr, ());
+   ASSERT(location != -1, ());
+   GLCHECK(glUniform1fFn(location, v));
+@@ -853,7 +888,7 @@ void GLFunctions::glUniformValuef(int8_t location, float v)
+ 
+ void GLFunctions::glUniformValuef(int8_t location, float v1, float v2)
+ {
+-  ASSERT_EQUAL(CurrentApiVersion, dp::ApiVersion::OpenGLES3, ());
++  ASSERT_NOT_EQUAL(CurrentApiVersion, dp::ApiVersion::Invalid, ());
+   ASSERT(glUniform2fFn != nullptr, ());
+   ASSERT(location != -1, ());
+   GLCHECK(glUniform2fFn(location, v1, v2));
+@@ -861,7 +896,7 @@ void GLFunctions::glUniformValuef(int8_t location, float v1, float v2)
+ 
+ void GLFunctions::glUniformValuef(int8_t location, float v1, float v2, float v3)
+ {
+-  ASSERT_EQUAL(CurrentApiVersion, dp::ApiVersion::OpenGLES3, ());
++  ASSERT_NOT_EQUAL(CurrentApiVersion, dp::ApiVersion::Invalid, ());
+   ASSERT(glUniform3fFn != nullptr, ());
+   ASSERT(location != -1, ());
+   GLCHECK(glUniform3fFn(location, v1, v2, v3));
+@@ -869,7 +904,7 @@ void GLFunctions::glUniformValuef(int8_t location, float v1, float v2, float v3)
+ 
+ void GLFunctions::glUniformValuef(int8_t location, float v1, float v2, float v3, float v4)
+ {
+-  ASSERT_EQUAL(CurrentApiVersion, dp::ApiVersion::OpenGLES3, ());
++  ASSERT_NOT_EQUAL(CurrentApiVersion, dp::ApiVersion::Invalid, ());
+   ASSERT(glUniform4fFn != nullptr, ());
+   ASSERT(location != -1, ());
+   GLCHECK(glUniform4fFn(location, v1, v2, v3, v4));
+@@ -877,7 +912,7 @@ void GLFunctions::glUniformValuef(int8_t location, float v1, float v2, float v3,
+ 
+ void GLFunctions::glUniformValuefv(int8_t location, float * v, uint32_t size)
+ {
+-  ASSERT_EQUAL(CurrentApiVersion, dp::ApiVersion::OpenGLES3, ());
++  ASSERT_NOT_EQUAL(CurrentApiVersion, dp::ApiVersion::Invalid, ());
+   ASSERT(glUniform1fvFn != nullptr, ());
+   ASSERT(location != -1, ());
+   GLCHECK(glUniform1fvFn(location, size, v));
+@@ -885,7 +920,7 @@ void GLFunctions::glUniformValuefv(int8_t location, float * v, uint32_t size)
+ 
+ void GLFunctions::glUniformMatrix4x4Value(int8_t location, float const * values)
+ {
+-  ASSERT_EQUAL(CurrentApiVersion, dp::ApiVersion::OpenGLES3, ());
++  ASSERT_NOT_EQUAL(CurrentApiVersion, dp::ApiVersion::Invalid, ());
+   ASSERT(glUniformMatrix4fvFn != nullptr, ());
+   ASSERT(location != -1, ());
+   GLCHECK(glUniformMatrix4fvFn(location, 1, GL_FALSE, values));
+@@ -893,7 +928,7 @@ void GLFunctions::glUniformMatrix4x4Value(int8_t location, float const * values)
+ 
+ uint32_t GLFunctions::glGetCurrentProgram()
+ {
+-  ASSERT_EQUAL(CurrentApiVersion, dp::ApiVersion::OpenGLES3, ());
++  ASSERT_NOT_EQUAL(CurrentApiVersion, dp::ApiVersion::Invalid, ());
+   GLint programIndex = 0;
+   GLCHECK(glGetIntegerv(GL_CURRENT_PROGRAM, &programIndex));
+   ASSERT_GREATER_OR_EQUAL(programIndex, 0, ());
+@@ -902,7 +937,7 @@ uint32_t GLFunctions::glGetCurrentProgram()
+ 
+ int32_t GLFunctions::glGetProgramiv(uint32_t program, glConst paramName)
+ {
+-  ASSERT_EQUAL(CurrentApiVersion, dp::ApiVersion::OpenGLES3, ());
++  ASSERT_NOT_EQUAL(CurrentApiVersion, dp::ApiVersion::Invalid, ());
+   ASSERT(glGetProgramivFn != nullptr, ());
+   GLint paramValue = 0;
+   GLCHECK(glGetProgramivFn(program, paramName, &paramValue));
+@@ -911,14 +946,14 @@ int32_t GLFunctions::glGetProgramiv(uint32_t program, glConst paramName)
+ 
+ void GLFunctions::glActiveTexture(glConst texBlock)
+ {
+-  ASSERT_EQUAL(CurrentApiVersion, dp::ApiVersion::OpenGLES3, ());
++  ASSERT_NOT_EQUAL(CurrentApiVersion, dp::ApiVersion::Invalid, ());
+   ASSERT(glActiveTextureFn != nullptr, ());
+   GLCHECK(glActiveTextureFn(texBlock));
+ }
+ 
+ uint32_t GLFunctions::glGenTexture()
+ {
+-  ASSERT_EQUAL(CurrentApiVersion, dp::ApiVersion::OpenGLES3, ());
++  ASSERT_NOT_EQUAL(CurrentApiVersion, dp::ApiVersion::Invalid, ());
+   GLuint result = std::numeric_limits<GLuint>::max();
+   GLCHECK(::glGenTextures(1, &result));
+   return result;
+@@ -926,19 +961,19 @@ uint32_t GLFunctions::glGenTexture()
+ 
+ void GLFunctions::glDeleteTexture(uint32_t id)
+ {
+-  ASSERT_EQUAL(CurrentApiVersion, dp::ApiVersion::OpenGLES3, ());
++  ASSERT_NOT_EQUAL(CurrentApiVersion, dp::ApiVersion::Invalid, ());
+   GLCHECK(::glDeleteTextures(1, &id));
+ }
+ 
+ void GLFunctions::glBindTexture(uint32_t textureID)
+ {
+-  ASSERT_EQUAL(CurrentApiVersion, dp::ApiVersion::OpenGLES3, ());
++  ASSERT_NOT_EQUAL(CurrentApiVersion, dp::ApiVersion::Invalid, ());
+   GLCHECK(::glBindTexture(GL_TEXTURE_2D, textureID));
+ }
+ 
+ void GLFunctions::glTexImage2D(int width, int height, glConst layout, glConst pixelType, void const * data)
+ {
+-  ASSERT_EQUAL(CurrentApiVersion, dp::ApiVersion::OpenGLES3, ());
++  ASSERT_NOT_EQUAL(CurrentApiVersion, dp::ApiVersion::Invalid, ());
+   // In OpenGL ES3:
+   // - we can't create unsized GL_RED texture, so we use GL_R8;
+   // - we can't create unsized GL_RG texture, so we use GL_RG8;
+@@ -976,60 +1011,60 @@ void GLFunctions::glTexImage2D(int width, int height, glConst layout, glConst pi
+ void GLFunctions::glTexSubImage2D(int x, int y, int width, int height, glConst layout, glConst pixelType,
+                                   void const * data)
+ {
+-  ASSERT_EQUAL(CurrentApiVersion, dp::ApiVersion::OpenGLES3, ());
++  ASSERT_NOT_EQUAL(CurrentApiVersion, dp::ApiVersion::Invalid, ());
+   GLCHECK(::glTexSubImage2D(GL_TEXTURE_2D, 0, x, y, width, height, layout, pixelType, data));
+ }
+ 
+ void GLFunctions::glTexParameter(glConst param, glConst value)
+ {
+-  ASSERT_EQUAL(CurrentApiVersion, dp::ApiVersion::OpenGLES3, ());
++  ASSERT_NOT_EQUAL(CurrentApiVersion, dp::ApiVersion::Invalid, ());
+   GLCHECK(::glTexParameteri(GL_TEXTURE_2D, param, value));
+ }
+ 
+ void GLFunctions::glDrawElements(glConst primitive, uint32_t sizeOfIndex, uint32_t indexCount, uint32_t startIndex)
+ {
+-  ASSERT_EQUAL(CurrentApiVersion, dp::ApiVersion::OpenGLES3, ());
++  ASSERT_NOT_EQUAL(CurrentApiVersion, dp::ApiVersion::Invalid, ());
+   GLCHECK(::glDrawElements(primitive, indexCount, sizeOfIndex == sizeof(uint32_t) ? GL_UNSIGNED_INT : GL_UNSIGNED_SHORT,
+                            reinterpret_cast<GLvoid *>(startIndex * sizeOfIndex)));
+ }
+ 
+ void GLFunctions::glDrawArrays(glConst mode, int32_t first, uint32_t count)
+ {
+-  ASSERT_EQUAL(CurrentApiVersion, dp::ApiVersion::OpenGLES3, ());
++  ASSERT_NOT_EQUAL(CurrentApiVersion, dp::ApiVersion::Invalid, ());
+   GLCHECK(::glDrawArrays(mode, first, count));
+ }
+ 
+ void GLFunctions::glGenFramebuffer(uint32_t * fbo)
+ {
+-  ASSERT_EQUAL(CurrentApiVersion, dp::ApiVersion::OpenGLES3, ());
++  ASSERT_NOT_EQUAL(CurrentApiVersion, dp::ApiVersion::Invalid, ());
+   ASSERT(glGenFramebuffersFn != nullptr, ());
+   GLCHECK(glGenFramebuffersFn(1, fbo));
+ }
+ 
+ void GLFunctions::glDeleteFramebuffer(uint32_t * fbo)
+ {
+-  ASSERT_EQUAL(CurrentApiVersion, dp::ApiVersion::OpenGLES3, ());
++  ASSERT_NOT_EQUAL(CurrentApiVersion, dp::ApiVersion::Invalid, ());
+   ASSERT(glDeleteFramebuffersFn != nullptr, ());
+   GLCHECK(glDeleteFramebuffersFn(1, fbo));
+ }
+ 
+ void GLFunctions::glFramebufferTexture2D(glConst attachment, glConst texture)
+ {
+-  ASSERT_EQUAL(CurrentApiVersion, dp::ApiVersion::OpenGLES3, ());
++  ASSERT_NOT_EQUAL(CurrentApiVersion, dp::ApiVersion::Invalid, ());
+   ASSERT(glFramebufferTexture2DFn != nullptr, ());
+   GLCHECK(glFramebufferTexture2DFn(GL_FRAMEBUFFER, attachment, GL_TEXTURE_2D, texture, 0));
+ }
+ 
+ void GLFunctions::glBindFramebuffer(uint32_t fbo)
+ {
+-  ASSERT_EQUAL(CurrentApiVersion, dp::ApiVersion::OpenGLES3, ());
++  ASSERT_NOT_EQUAL(CurrentApiVersion, dp::ApiVersion::Invalid, ());
+   ASSERT(glBindFramebufferFn != nullptr, ());
+   GLCHECK(glBindFramebufferFn(GL_FRAMEBUFFER, fbo));
+ }
+ 
+ uint32_t GLFunctions::glCheckFramebufferStatus()
+ {
+-  ASSERT_EQUAL(CurrentApiVersion, dp::ApiVersion::OpenGLES3, ());
++  ASSERT_NOT_EQUAL(CurrentApiVersion, dp::ApiVersion::Invalid, ());
+   ASSERT(glCheckFramebufferStatusFn != nullptr, ());
+   uint32_t const result = glCheckFramebufferStatusFn(GL_FRAMEBUFFER);
+   GLCHECKCALL();
+@@ -1038,7 +1073,7 @@ uint32_t GLFunctions::glCheckFramebufferStatus()
+ 
+ void GLFunctions::glLineWidth(uint32_t value)
+ {
+-  ASSERT_EQUAL(CurrentApiVersion, dp::ApiVersion::OpenGLES3, ());
++  ASSERT_NOT_EQUAL(CurrentApiVersion, dp::ApiVersion::Invalid, ());
+   GLCHECK(::glLineWidth(static_cast<float>(value)));
+ }
+ 
+@@ -1059,7 +1094,7 @@ std::string GetGLError(GLenum error)
+ 
+ void CheckGLError(base::SrcPoint const & srcPoint)
+ {
+-  ASSERT_EQUAL(GLFunctions::CurrentApiVersion, dp::ApiVersion::OpenGLES3, ());
++  ASSERT_NOT_EQUAL(GLFunctions::CurrentApiVersion, dp::ApiVersion::Invalid, ());
+   GLenum result = glGetError();
+   while (result != GL_NO_ERROR)
+   {
+diff --git a/libs/drape/gl_gpu_program.cpp b/libs/drape/gl_gpu_program.cpp
+index b1c8def..71f925b 100644
+--- a/libs/drape/gl_gpu_program.cpp
++++ b/libs/drape/gl_gpu_program.cpp
+@@ -54,7 +54,14 @@ void GLGpuProgram::Unbind()
+ 
+ int8_t GLGpuProgram::GetAttributeLocation(std::string const & attributeName) const
+ {
+-  return GLFunctions::glGetAttribLocation(m_programID, attributeName);
++  // Without vertex array objects this is called for every attribute of every draw call, and asking the driver is slow.
++  auto const it = m_attributeLocations.find(attributeName);
++  if (it != m_attributeLocations.end())
++    return it->second;
++
++  int8_t const location = GLFunctions::glGetAttribLocation(m_programID, attributeName);
++  m_attributeLocations.emplace(attributeName, location);
++  return location;
+ }
+ 
+ int8_t GLGpuProgram::GetUniformLocation(std::string const & uniformName) const
+diff --git a/libs/drape/gl_gpu_program.hpp b/libs/drape/gl_gpu_program.hpp
+index e548a58..e0500a8 100644
+--- a/libs/drape/gl_gpu_program.hpp
++++ b/libs/drape/gl_gpu_program.hpp
+@@ -6,6 +6,7 @@
+ #include "drape/shader.hpp"
+ 
+ #include <string>
++#include <unordered_map>
+ 
+ #include "3party/ankerl/unordered_dense.h"
+ 
+@@ -44,6 +45,7 @@ private:
+   ref_ptr<Shader> m_fragmentShader;
+ 
+   UniformsInfo m_uniforms;
++  mutable std::unordered_map<std::string, int8_t> m_attributeLocations;
+   uint8_t m_textureSlotsCount = 0;
+   uint32_t m_numericUniformsCount = 0;
+ };
+diff --git a/libs/drape/gl_includes.hpp b/libs/drape/gl_includes.hpp
+index 57a68d1..d449434 100644
+--- a/libs/drape/gl_includes.hpp
++++ b/libs/drape/gl_includes.hpp
+@@ -21,6 +21,12 @@
+ #include <GLES2/gl2.h>
+ #include <GLES2/gl2ext.h>
+ #include "android/sdk/src/main/cpp/app/organicmaps/sdk/opengl/gl3stub.h"
++#elif defined(OMIM_GLES2)
++// ES3 headers are only needed for enum values: no ES3 function may be referenced, they may be missing at run time.
++#define GL_GLEXT_PROTOTYPES
++#include <EGL/egl.h>
++#include <GLES3/gl3.h>
++#include <GLES2/gl2ext.h>
+ #elif defined(OMIM_OS_LINUX)
+ #define GL_GLEXT_PROTOTYPES
+ #include <GL/gl.h>
+diff --git a/libs/drape/hw_texture.cpp b/libs/drape/hw_texture.cpp
+index 743720c..6596b35 100644
+--- a/libs/drape/hw_texture.cpp
++++ b/libs/drape/hw_texture.cpp
+@@ -37,7 +37,7 @@ std::string DebugPrint(HWTexture::Params const & p)
+ void UnpackFormat(ref_ptr<dp::GraphicsContext> context, TextureFormat format, glConst & layout, glConst & pixelType)
+ {
+   auto const apiVersion = context->GetApiVersion();
+-  CHECK(apiVersion == dp::ApiVersion::OpenGLES3, ());
++  CHECK(apiVersion == dp::ApiVersion::OpenGLES2 || apiVersion == dp::ApiVersion::OpenGLES3, ());
+ 
+   switch (format)
+   {
+@@ -47,16 +47,20 @@ void UnpackFormat(ref_ptr<dp::GraphicsContext> context, TextureFormat format, gl
+     return;
+ 
+   case TextureFormat::Red:
+-    layout = gl_const::GLRed;
++    // OpenGL ES2 has no GL_RED. GL_LUMINANCE is also one byte per pixel and is sampled the same way, as .r
++    layout = apiVersion == dp::ApiVersion::OpenGLES2 ? gl_const::GLLuminance : gl_const::GLRed;
+     pixelType = gl_const::GL8BitOnChannel;
+     return;
+ 
+   case TextureFormat::RedGreen:
+-    layout = gl_const::GLRedGreen;
++    // On OpenGL ES2 2-channel textures are not supported.
++    layout = (apiVersion == dp::ApiVersion::OpenGLES2) ? gl_const::GLRGBA : gl_const::GLRedGreen;
+     pixelType = gl_const::GL8BitOnChannel;
+     return;
+ 
+   case TextureFormat::DepthStencil:
++    // OpenGLES2 does not support texture-based depth-stencil.
++    CHECK(apiVersion != dp::ApiVersion::OpenGLES2, ());
+     layout = gl_const::GLDepthStencil;
+     pixelType = gl_const::GLUnsignedInt24_8Type;
+     return;
+diff --git a/libs/drape/index_storage.cpp b/libs/drape/index_storage.cpp
+index 8518aac..4286519 100644
+--- a/libs/drape/index_storage.cpp
++++ b/libs/drape/index_storage.cpp
+@@ -53,7 +53,7 @@ void const * IndexStorage::GetRawConst() const
+ bool IndexStorage::IsSupported32bit()
+ {
+   // We do not use 32-bit indices now to reduce size of index buffers.
+-  static bool const supports32Bit = false;
++  static bool const supports32Bit = false;//GLFunctions::ExtensionsList.IsSupported(GLExtensionsList::UintIndices);
+   return supports32Bit;
+ }
+ 
+diff --git a/libs/drape/mesh_object.cpp b/libs/drape/mesh_object.cpp
+index 48f67bb..96af206 100644
+--- a/libs/drape/mesh_object.cpp
++++ b/libs/drape/mesh_object.cpp
+@@ -37,8 +37,13 @@ public:
+   {
+     UNUSED_VALUE(context);
+ 
+-    m_VAO = GLFunctions::glGenVertexArray();
+-    GLFunctions::glBindVertexArray(m_VAO);
++    bool const isVAOSupported =
++      GLFunctions::ExtensionsList.IsSupported(dp::GLExtensionsList::VertexArrayObject);
++    if (isVAOSupported)
++    {
++      m_VAO = GLFunctions::glGenVertexArray();
++      GLFunctions::glBindVertexArray(m_VAO);
++    }
+ 
+     for (auto & buffer : m_mesh->m_buffers)
+     {
+@@ -60,18 +65,12 @@ public:
+                                   m_mesh->m_indices.data(), gl_const::GLStaticDraw);
+       }
+ 
+-      ref_ptr<dp::GLGpuProgram> p = program;
+-      for (auto const & attribute : buffer->m_attributes)
+-      {
+-        int8_t const attributePosition = p->GetAttributeLocation(attribute.m_attributeName);
+-        ASSERT_NOT_EQUAL(attributePosition, -1, ());
+-        GLFunctions::glEnableVertexAttribute(attributePosition);
+-        GLFunctions::glVertexAttributePointer(attributePosition, attribute.m_componentsCount, attribute.m_type, false,
+-                                              buffer->GetStrideInBytes(), attribute.m_offset);
+-      }
++      if (isVAOSupported)
++        BindAttributes(program, *buffer);
+     }
+ 
+-    GLFunctions::glBindVertexArray(0);
++    if (isVAOSupported)
++      GLFunctions::glBindVertexArray(0);
+     GLFunctions::glBindBuffer(0, gl_const::GLArrayBuffer);
+     if (!m_mesh->m_indices.empty())
+       GLFunctions::glBindBuffer(0, gl_const::GLElementArrayBuffer);
+@@ -123,11 +122,27 @@ public:
+     GLFunctions::glBindBuffer(0, gl_const::GLElementArrayBuffer);
+   }
+ 
+-  void Bind(ref_ptr<dp::GpuProgram> program) override { GLFunctions::glBindVertexArray(m_VAO); }
++  void Bind(ref_ptr<dp::GpuProgram> program) override
++  {
++    if (GLFunctions::ExtensionsList.IsSupported(dp::GLExtensionsList::VertexArrayObject))
++    {
++      GLFunctions::glBindVertexArray(m_VAO);
++      return;
++    }
++
++    for (auto const & buffer : m_mesh->m_buffers)
++    {
++      GLFunctions::glBindBuffer(buffer->m_bufferId, gl_const::GLArrayBuffer);
++      BindAttributes(program, *buffer);
++    }
++    if (m_indexBuffer != 0)
++      GLFunctions::glBindBuffer(m_indexBuffer, gl_const::GLElementArrayBuffer);
++  }
+ 
+   void Unbind() override
+   {
+-    GLFunctions::glBindVertexArray(0);
++    if (GLFunctions::ExtensionsList.IsSupported(dp::GLExtensionsList::VertexArrayObject))
++      GLFunctions::glBindVertexArray(0);
+     GLFunctions::glBindBuffer(0, gl_const::GLArrayBuffer);
+     if (m_indexBuffer != 0)
+       GLFunctions::glBindBuffer(0, gl_const::GLElementArrayBuffer);
+@@ -148,6 +163,18 @@ public:
+   }
+ 
+ private:
++  static void BindAttributes(ref_ptr<dp::GLGpuProgram> program, dp::MeshObject::VertexBufferBase const & buffer)
++  {
++    for (auto const & attribute : buffer.m_attributes)
++    {
++      int8_t const attributePosition = program->GetAttributeLocation(attribute.m_attributeName);
++      ASSERT_NOT_EQUAL(attributePosition, -1, ());
++      GLFunctions::glEnableVertexAttribute(attributePosition);
++      GLFunctions::glVertexAttributePointer(attributePosition, attribute.m_componentsCount, attribute.m_type, false,
++                                            buffer.GetStrideInBytes(), attribute.m_offset);
++    }
++  }
++
+   ref_ptr<dp::MeshObject> m_mesh;
+   uint32_t m_VAO = 0;
+   uint32_t m_indexBuffer = 0;
+@@ -158,7 +185,7 @@ MeshObject::MeshObject(ref_ptr<dp::GraphicsContext> context, DrawPrimitive drawP
+   , m_debugName(debugName)
+ {
+   auto const apiVersion = context->GetApiVersion();
+-  if (apiVersion == dp::ApiVersion::OpenGLES3)
++  if (apiVersion == dp::ApiVersion::OpenGLES2 || apiVersion == dp::ApiVersion::OpenGLES3)
+   {
+     InitForOpenGL();
+   }
+diff --git a/libs/drape/render_state.cpp b/libs/drape/render_state.cpp
+index 3eb2f6f..57419f1 100644
+--- a/libs/drape/render_state.cpp
++++ b/libs/drape/render_state.cpp
+@@ -33,7 +33,7 @@ void AlphaBlendingState::Apply(ref_ptr<GraphicsContext> context)
+ {
+   // For Metal Rendering these settings must be set in the pipeline state.
+   auto const apiVersion = context->GetApiVersion();
+-  if (apiVersion == dp::ApiVersion::OpenGLES3)
++  if (apiVersion == dp::ApiVersion::OpenGLES2 || apiVersion == dp::ApiVersion::OpenGLES3)
+   {
+     GLFunctions::glBlendEquation(gl_const::GLAddBlend);
+     GLFunctions::glBlendFunc(gl_const::GLSrcAlpha, gl_const::GLOneMinusSrcAlpha);
+@@ -46,7 +46,7 @@ void Blending::Apply(ref_ptr<GraphicsContext> context, ref_ptr<GpuProgram> progr
+ {
+   // For Metal Rendering these settings must be set in the pipeline state.
+   auto const apiVersion = context->GetApiVersion();
+-  if (apiVersion == dp::ApiVersion::OpenGLES3)
++  if (apiVersion == dp::ApiVersion::OpenGLES2 || apiVersion == dp::ApiVersion::OpenGLES3)
+     if (m_isEnabled)
+       GLFunctions::glEnable(gl_const::GLBlending);
+     else
+@@ -214,7 +214,7 @@ void TextureState::ApplyTextures(ref_ptr<GraphicsContext> context, RenderState c
+ {
+   m_usedSlots = 0;
+   auto const apiVersion = context->GetApiVersion();
+-  if (apiVersion == dp::ApiVersion::OpenGLES3)
++  if (apiVersion == dp::ApiVersion::OpenGLES2 || apiVersion == dp::ApiVersion::OpenGLES3)
+   {
+     ref_ptr<dp::GLGpuProgram> p = program;
+     for (auto const & texture : state.GetTextures())
+@@ -322,7 +322,7 @@ void ApplyState(ref_ptr<GraphicsContext> context, ref_ptr<GpuProgram> program, R
+ 
+   if (state.GetDrawAsLine())
+   {
+-    if (apiVersion == dp::ApiVersion::OpenGLES3)
++    if (apiVersion == dp::ApiVersion::OpenGLES2 || apiVersion == dp::ApiVersion::OpenGLES3)
+     {
+       ASSERT_GREATER_OR_EQUAL(state.GetLineWidth(), 0, ());
+       GLFunctions::glLineWidth(static_cast<uint32_t>(state.GetLineWidth()));
+diff --git a/libs/drape/support_manager.cpp b/libs/drape/support_manager.cpp
+index cc44fc3..da0a19a 100644
+--- a/libs/drape/support_manager.cpp
++++ b/libs/drape/support_manager.cpp
+@@ -35,7 +35,7 @@ void SupportManager::Init(ref_ptr<GraphicsContext> context)
+   LOG(LINFO, ("Renderer =", m_rendererName, "| Api =", context->GetApiVersion(), "| Version =", m_rendererVersion));
+ 
+   auto const apiVersion = context->GetApiVersion();
+-  if (apiVersion == dp::ApiVersion::OpenGLES3)
++  if (apiVersion == dp::ApiVersion::OpenGLES2 || apiVersion == dp::ApiVersion::OpenGLES3)
+   {
+     m_maxLineWidth = static_cast<float>(std::max(1, GLFunctions::glGetMaxLineWidth()));
+     m_maxTextureSize = static_cast<uint32_t>(GLFunctions::glGetInteger(gl_const::GLMaxTextureSize));
+diff --git a/libs/drape/texture_manager.cpp b/libs/drape/texture_manager.cpp
+index d5b9391..34233b8 100644
+--- a/libs/drape/texture_manager.cpp
++++ b/libs/drape/texture_manager.cpp
+@@ -192,7 +192,7 @@ bool TextureManager::UpdateDynamicTextures(ref_ptr<dp::GraphicsContext> context)
+   if (m_nothingToUpload.test_and_set())
+   {
+     auto const apiVersion = context->GetApiVersion();
+-    if (apiVersion == dp::ApiVersion::OpenGLES3)
++    if (apiVersion == dp::ApiVersion::OpenGLES2 || apiVersion == dp::ApiVersion::OpenGLES3)
+     {
+       // For some reasons OpenGL can not update textures immediately.
+       // Here we use some timeout to prevent rendering frozening.
+@@ -308,7 +308,7 @@ void TextureManager::Init(ref_ptr<dp::GraphicsContext> context, Params const & p
+ 
+   m_maxTextureSize = std::min(kMaxTextureSize, dp::SupportManager::Instance().GetMaxTextureSize());
+   auto const apiVersion = context->GetApiVersion();
+-  if (apiVersion == dp::ApiVersion::OpenGLES3)
++  if (apiVersion == dp::ApiVersion::OpenGLES2 || apiVersion == dp::ApiVersion::OpenGLES3)
+     GLFunctions::glPixelStore(gl_const::GLUnpackAlignment, 1);
+ 
+   // Initialize symbols.
+@@ -326,11 +326,14 @@ void TextureManager::Init(ref_ptr<dp::GraphicsContext> context, Params const & p
+   m_arrowTexture = CreateArrowTexture(context, make_ref(m_textureAllocator), params.m_arrowTexturePath,
+                                       params.m_arrowTextureUseDefaultResourceFolder);
+ 
+-  // SMAA.
+-  m_smaaAreaTexture = make_unique_dp<StaticTexture>(context, "smaa-area.png", StaticTexture::kDefaultResource,
+-                                                    dp::TextureFormat::RedGreen, make_ref(m_textureAllocator));
+-  m_smaaSearchTexture = make_unique_dp<StaticTexture>(context, "smaa-search.png", StaticTexture::kDefaultResource,
+-                                                      dp::TextureFormat::Red, make_ref(m_textureAllocator));
++  // SMAA is not supported on OpenGL ES2.
++  if (apiVersion != dp::ApiVersion::OpenGLES2)
++  {
++    m_smaaAreaTexture = make_unique_dp<StaticTexture>(context, "smaa-area.png", StaticTexture::kDefaultResource,
++                                                      dp::TextureFormat::RedGreen, make_ref(m_textureAllocator));
++    m_smaaSearchTexture = make_unique_dp<StaticTexture>(context, "smaa-search.png", StaticTexture::kDefaultResource,
++                                                        dp::TextureFormat::Red, make_ref(m_textureAllocator));
++  }
+ 
+   InitStipplePen(params, nullptr /* texturesToCleanup */);
+ 
+diff --git a/libs/drape/vertex_array_buffer.cpp b/libs/drape/vertex_array_buffer.cpp
+index 1dfd719..ff5a922 100644
+--- a/libs/drape/vertex_array_buffer.cpp
++++ b/libs/drape/vertex_array_buffer.cpp
+@@ -59,6 +59,9 @@ public:
+       return false;
+ 
+     m_program = program;
++    // If OES_vertex_array_object not supported, than buffers will be bound on each render call.
++    if (!GLFunctions::ExtensionsList.IsSupported(GLExtensionsList::VertexArrayObject))
++      return false;
+ 
+     if (m_VAO != 0)
+       GLFunctions::glDeleteVertexArray(m_VAO);
+@@ -68,12 +71,19 @@ public:
+ 
+   bool Bind() override
+   {
++    if (!GLFunctions::ExtensionsList.IsSupported(GLExtensionsList::VertexArrayObject))
++      return false;
++
+     ASSERT(m_VAO != 0, ("You need to call Build method before bind it and render."));
+     GLFunctions::glBindVertexArray(m_VAO);
+     return true;
+   }
+ 
+-  void Unbind() override { GLFunctions::glBindVertexArray(0); }
++  void Unbind() override
++  {
++    if (GLFunctions::ExtensionsList.IsSupported(GLExtensionsList::VertexArrayObject))
++      GLFunctions::glBindVertexArray(0);
++  }
+ 
+   void BindBuffers(BuffersMap const & buffers) const override
+   {
+@@ -146,7 +156,7 @@ void VertexArrayBuffer::PreflushImpl(ref_ptr<GraphicsContext> context)
+   // Preflush can be called on BR, where impl is not initialized.
+   // For Metal rendering this code has no meaning.
+   auto const apiVersion = context->GetApiVersion();
+-  if (apiVersion == dp::ApiVersion::OpenGLES3)
++  if (apiVersion == dp::ApiVersion::OpenGLES2 || apiVersion == dp::ApiVersion::OpenGLES3)
+   {
+     GLFunctions::glBindBuffer(0, gl_const::GLElementArrayBuffer);
+     GLFunctions::glBindBuffer(0, gl_const::GLArrayBuffer);
+@@ -190,7 +200,7 @@ void VertexArrayBuffer::Build(ref_ptr<GraphicsContext> context, ref_ptr<GpuProgr
+   if (!m_impl)
+   {
+     auto const apiVersion = context->GetApiVersion();
+-    if (apiVersion == dp::ApiVersion::OpenGLES3)
++    if (apiVersion == dp::ApiVersion::OpenGLES2 || apiVersion == dp::ApiVersion::OpenGLES3)
+     {
+       m_impl = make_unique_dp<GLVertexArrayBufferImpl>();
+     }
+diff --git a/libs/drape_frontend/drape_engine.cpp b/libs/drape_frontend/drape_engine.cpp
+index fcef4d9..baa4fa5 100644
+--- a/libs/drape_frontend/drape_engine.cpp
++++ b/libs/drape_frontend/drape_engine.cpp
+@@ -400,12 +400,14 @@ void DrapeEngine::SetRenderingEnabled(ref_ptr<dp::GraphicsContextFactory> contex
+ {
+   m_backend->SetRenderingEnabled(contextFactory);
+   m_frontend->SetRenderingEnabled(contextFactory);
++  m_isRenderingEnabled = true;
+ 
+   LOG(LDEBUG, ("Rendering enabled"));
+ }
+ 
+ void DrapeEngine::SetRenderingDisabled(bool const destroySurface)
+ {
++  m_isRenderingEnabled = false;
+   m_frontend->SetRenderingDisabled(destroySurface);
+   m_backend->SetRenderingDisabled(destroySurface);
+ 
+@@ -552,6 +554,10 @@ void DrapeEngine::SetCompassInfo(location::CompassInfo const & info)
+ void DrapeEngine::SetGpsInfo(location::GpsInfo const & info, df::NavigationContext const & navigationContext,
+                              location::RouteMatchingInfo const & routeInfo)
+ {
++  // Positions would pile up in the queue while the screen is off. The next one after that is enough.
++  if (!m_isRenderingEnabled)
++    return;
++
+   m_threadCommutator->PostMessage(ThreadsCommutator::RenderThread,
+                                   make_unique_dp<GpsInfoMessage>(info, navigationContext, routeInfo),
+                                   MessagePriority::Normal);
+diff --git a/libs/drape_frontend/drape_engine.hpp b/libs/drape_frontend/drape_engine.hpp
+index dd124e1..71b3e30 100644
+--- a/libs/drape_frontend/drape_engine.hpp
++++ b/libs/drape_frontend/drape_engine.hpp
+@@ -313,6 +313,7 @@ private:
+   std::atomic<dp::DrapeID> m_drapeIdGenerator = 0;
+ 
+   double m_startBackgroundTime = 0;
++  std::atomic<bool> m_isRenderingEnabled = true;
+ 
+   // temporary storage used to transfer and conflate the latest accessibility data into the GUI thread
+   std::atomic<dp::AccessibilityData *> m_accessibilityData;
+diff --git a/libs/drape_frontend/frontend_renderer.cpp b/libs/drape_frontend/frontend_renderer.cpp
+index 13552d4..9b10cea 100644
+--- a/libs/drape_frontend/frontend_renderer.cpp
++++ b/libs/drape_frontend/frontend_renderer.cpp
+@@ -971,7 +971,20 @@ void FrontendRenderer::AcceptMessage(ref_ptr<Message> message)
+   case Message::Type::PostUserEvent:
+   {
+     ref_ptr<PostUserEventMessage> msg = message;
+-    AddUserEvent(msg->AcceptEvent());
++    auto event = msg->AcceptEvent();
++    // Only events from outside: following the position moves the map as well.
++    switch (event->GetType())
++    {
++    case UserEvent::EventType::Touch:
++    case UserEvent::EventType::Scale:
++    case UserEvent::EventType::SetCenter:
++    case UserEvent::EventType::SetRect:
++    case UserEvent::EventType::SetAnyRect:
++    case UserEvent::EventType::Move:
++    case UserEvent::EventType::Scroll: m_sinceInteraction.Reset(); break;
++    default: break;
++    }
++    AddUserEvent(std::move(event));
+     break;
+   }
+ 
+@@ -1436,7 +1449,7 @@ void FrontendRenderer::RenderScene(ScreenBase const & modelView, bool activeFram
+     RefreshBgColor();
+ 
+     uint32_t clearBits = dp::ClearBits::ColorBit | dp::ClearBits::DepthBit;
+-    if (m_apiVersion == dp::ApiVersion::OpenGLES3)
++    if (m_apiVersion == dp::ApiVersion::OpenGLES2 || m_apiVersion == dp::ApiVersion::OpenGLES3)
+       clearBits |= dp::ClearBits::StencilBit;
+ 
+     uint32_t storeBits = dp::ClearBits::ColorBit;
+@@ -1532,7 +1545,7 @@ void FrontendRenderer::RenderScene(ScreenBase const & modelView, bool activeFram
+   if (IsValidCurrentZoom())
+   {
+     uint32_t clearBits = dp::ClearBits::DepthBit;
+-    if (m_apiVersion == dp::ApiVersion::OpenGLES3)
++    if (m_apiVersion == dp::ApiVersion::OpenGLES2 || m_apiVersion == dp::ApiVersion::OpenGLES3)
+       clearBits |= dp::ClearBits::StencilBit;
+     m_context->Clear(clearBits, dp::kClearBitsStoreAll);
+ 
+@@ -1545,7 +1558,11 @@ void FrontendRenderer::RenderScene(ScreenBase const & modelView, bool activeFram
+ 
+ #if defined(OMIM_OS_DESKTOP)
+   if (m_graphicsStage == GraphicsStage::WaitRendering)
++  {
+     m_graphicsStage = GraphicsStage::Rendered;
++    // Don't wait until the renderer is idle: position updates can keep it busy forever.
++    EmitGraphicsReady();
++  }
+ #endif
+ }
+ 
+@@ -1909,6 +1926,22 @@ void FrontendRenderer::RenderFrame()
+     std::this_thread::sleep_for(std::chrono::milliseconds(ms));
+   }
+ 
++#ifdef OMIM_GLES2
++  // Every update of the position starts an animation that lasts until the next one. At full speed that keeps slow
++  // devices busy all the time, for movements of less than a pixel. Messages are still handled in between, so that
++  // touches don't have to wait.
++  double constexpr kIdleFrameTime = 0.1;
++  double constexpr kInteractionTime = 2.0;
++  while (!canSuspend && m_sinceInteraction.ElapsedSeconds() > kInteractionTime &&
++         m_frameData.m_timer.ElapsedSeconds() < kIdleFrameTime && IsRenderingEnabled())
++  {
++    if (ProcessSingleMessage(false /* waitForMessage */))
++      m_frameData.m_forceFullRedrawNextFrame = true;
++    else
++      std::this_thread::sleep_for(std::chrono::milliseconds(10));
++  }
++#endif
++
+   m_frameData.m_frameTime = m_frameData.m_timer.ElapsedSeconds();
+   m_frameValues.m_frameTime = m_frameData.m_frameTime;
+   scaleFpsHelper.SetFrameTime(m_frameData.m_frameTime,
+@@ -2335,7 +2368,13 @@ TTilesCollection FrontendRenderer::ResolveTileKeys(ScreenBase const & screen)
+ {
+   m2::RectD rect = screen.ClipRect();
+   double const vs = VisualParams::Instance().GetVisualScale();
+-  double const extension = vs * dp::kScreenPixelRectExtension * screen.GetScale();
++#ifdef OMIM_GLES2
++  // Less than for other devices: they have bigger screens, and more power to prepare what's outside.
++  double constexpr kExtension = 25;
++#else
++  double constexpr kExtension = dp::kScreenPixelRectExtension;
++#endif
++  double const extension = vs * kExtension * screen.GetScale();
+   rect.Inflate(extension, extension);
+   int const dataZoomLevel = ClipTileZoomByMaxDataZoom(GetCurrentZoom());
+ 
+diff --git a/libs/drape_frontend/frontend_renderer.hpp b/libs/drape_frontend/frontend_renderer.hpp
+index d0a608d..df0790f 100644
+--- a/libs/drape_frontend/frontend_renderer.hpp
++++ b/libs/drape_frontend/frontend_renderer.hpp
+@@ -485,6 +485,8 @@ private:
+     static uint32_t constexpr kMaxInactiveFrames = 2;
+   };
+   FrameData m_frameData;
++  // Since the user moved or scaled the map.
++  base::Timer m_sinceInteraction;
+ 
+ #ifdef DEBUG
+   bool m_isTeardowned;
+diff --git a/libs/drape_frontend/gui/layer_render.cpp b/libs/drape_frontend/gui/layer_render.cpp
+index 2211333..f92c1d6 100644
+--- a/libs/drape_frontend/gui/layer_render.cpp
++++ b/libs/drape_frontend/gui/layer_render.cpp
+@@ -377,6 +377,7 @@ void LayerCacher::CacheScaleFpsLabel(ref_ptr<dp::GraphicsContext> context, Posit
+     std::string apiLabel;
+     switch (apiVersion)
+     {
++    case dp::ApiVersion::OpenGLES2: apiLabel = "GL2"; break;
+     case dp::ApiVersion::OpenGLES3: apiLabel = "GL3"; break;
+     case dp::ApiVersion::Metal: apiLabel = "M"; break;
+     case dp::ApiVersion::Vulkan: apiLabel = "V"; break;
+diff --git a/libs/drape_frontend/metaline_manager.cpp b/libs/drape_frontend/metaline_manager.cpp
+index 24bf1d2..f2974c6 100644
+--- a/libs/drape_frontend/metaline_manager.cpp
++++ b/libs/drape_frontend/metaline_manager.cpp
+@@ -28,6 +28,12 @@ void MetalineManager::Stop()
+ 
+ void MetalineManager::Update(std::set<MwmSet::MwmId> const & mwms)
+ {
++#ifdef OMIM_GLES2
++  // This reads every road of a map, for names that continue across the parts of a road. On the slow devices that still
++  // need OpenGL ES 2.0 that competes with drawing the map for minutes, and takes tens of megabytes.
++  return;
++#endif
++
+   std::lock_guard<std::mutex> lock(m_mwmsMutex);
+   for (auto const & mwm : mwms)
+   {
+diff --git a/libs/drape_frontend/postprocess_renderer.cpp b/libs/drape_frontend/postprocess_renderer.cpp
+index 27507fa..b2ee42e 100644
+--- a/libs/drape_frontend/postprocess_renderer.cpp
++++ b/libs/drape_frontend/postprocess_renderer.cpp
+@@ -194,6 +194,10 @@ bool PostprocessRenderer::IsEnabled() const
+ 
+ void PostprocessRenderer::SetEffectEnabled(ref_ptr<dp::GraphicsContext> context, Effect effect, bool enabled)
+ {
++  // Do not support AA for OpenGLES 2.0.
++  if (m_apiVersion == dp::ApiVersion::OpenGLES2 && effect == Effect::Antialiasing)
++    return;
++
+   auto const oldValue = m_effects;
+   auto const effectMask = static_cast<uint32_t>(effect);
+   m_effects = (m_effects & ~effectMask) | (enabled ? effectMask : 0);
+@@ -268,7 +272,7 @@ bool PostprocessRenderer::EndFrame(ref_ptr<dp::GraphicsContext> context, ref_ptr
+     ASSERT(m_staticTextures->m_smaaAreaTexture != nullptr, ());
+     ASSERT(m_staticTextures->m_smaaSearchTexture != nullptr, ());
+ 
+-    if (m_apiVersion == dp::ApiVersion::OpenGLES3)
++    if (m_apiVersion == dp::ApiVersion::OpenGLES2 || m_apiVersion == dp::ApiVersion::OpenGLES3)
+     {
+       ASSERT_GREATER(m_staticTextures->m_smaaAreaTexture->GetID(), 0, ());
+       ASSERT_GREATER(m_staticTextures->m_smaaSearchTexture->GetID(), 0, ());
+@@ -387,6 +391,11 @@ void PostprocessRenderer::DisableWritingToStencil(ref_ptr<dp::GraphicsContext> c
+ 
+ void PostprocessRenderer::UpdateFramebuffers(ref_ptr<dp::GraphicsContext> context, uint32_t width, uint32_t height)
+ {
++  // Antialiasing is not supported on OpenGL ES2, so an intermediate framebuffer would only cost an extra full-screen
++  // pass. Without it IsEnabled() is false and frames go straight to the default framebuffer.
++  if (m_apiVersion == dp::ApiVersion::OpenGLES2)
++    return;
++
+   TRACE_SECTION("[drape] PostprocessRenderer::UpdateFramebuffers");
+   ASSERT_NOT_EQUAL(width, 0, ());
+   ASSERT_NOT_EQUAL(height, 0, ());
+diff --git a/libs/drape_frontend/rule_drawer.cpp b/libs/drape_frontend/rule_drawer.cpp
+index 96ef4b1..93f8fe6 100644
+--- a/libs/drape_frontend/rule_drawer.cpp
++++ b/libs/drape_frontend/rule_drawer.cpp
+@@ -184,7 +184,9 @@ RuleDrawer::RuleDrawer(TCheckCancelledCallback const & checkCancelled, TIsCountr
+ 
+   auto & vparams = df::VisualParams::Instance();
+   int32_t tileSize = vparams.GetTileSize();
+-  m2::RectD const r = tileKey.GetGlobalRect(false /* clipByDataMaxZoom */);
++  // The scale doesn't depend on how small the tiles are.
++  m2::RectD r = tileKey.GetGlobalRect(false /* clipByDataMaxZoom */);
++  r.Scale(kTileSizeDivisor);
+   ScreenBase geometryConvertor;
+   geometryConvertor.OnSize(0, 0, tileSize, tileSize);
+   geometryConvertor.SetFromRect(m2::AnyRectD(r));
+diff --git a/libs/drape_frontend/tile_key.cpp b/libs/drape_frontend/tile_key.cpp
+index 98196c1..087c3ad 100644
+--- a/libs/drape_frontend/tile_key.cpp
++++ b/libs/drape_frontend/tile_key.cpp
+@@ -13,6 +13,12 @@
+ 
+ namespace df
+ {
++double GetTileSizeGlobal(int zoomLevel)
++{
++  // Mercator SizeX and SizeY are equal.
++  return mercator::Bounds::kRangeX / (1 << (zoomLevel - 1)) / kTileSizeDivisor;
++}
++
+ namespace
+ {
+ uint32_t constexpr GetMask(uint8_t bitsCount)
+@@ -83,9 +89,7 @@ m2::RectD TileKey::GetGlobalRect(bool clipByDataMaxZoom) const
+ {
+   int const zoomLevel = clipByDataMaxZoom ? ClipTileZoomByMaxDataZoom(m_zoomLevel) : m_zoomLevel;
+   ASSERT_GREATER(zoomLevel, 0, ());
+-  double const worldSizeDivisor = 1 << (zoomLevel - 1);
+-  // Mercator SizeX and SizeY are equal.
+-  double const rectSize = mercator::Bounds::kRangeX / worldSizeDivisor;
++  double const rectSize = GetTileSizeGlobal(zoomLevel);
+ 
+   double const startX = m_x * rectSize;
+   double const startY = m_y * rectSize;
+diff --git a/libs/drape_frontend/tile_key.hpp b/libs/drape_frontend/tile_key.hpp
+index 3c9a359..bd4851a 100644
+--- a/libs/drape_frontend/tile_key.hpp
++++ b/libs/drape_frontend/tile_key.hpp
+@@ -13,6 +13,17 @@ class ScreenBase;
+ 
+ namespace df
+ {
++/// Side of a tile in mercator units.
++double GetTileSizeGlobal(int zoomLevel);
++/// By how much tiles are smaller than in the usual grid, where each has twice VisualParams::GetTileSize() pixels.
++/// On a watch with a 400 pixel screen that would be 1024 pixels, and for every zoom step the map would be prepared in an
++/// area more than ten times the size of the screen.
++#ifdef OMIM_GLES2
++int constexpr kTileSizeDivisor = 2;
++#else
++int constexpr kTileSizeDivisor = 1;
++#endif
++
+ struct TileKey
+ {
+   TileKey();
+diff --git a/libs/drape_frontend/tile_utils.cpp b/libs/drape_frontend/tile_utils.cpp
+index 03a1566..6cb74e2 100644
+--- a/libs/drape_frontend/tile_utils.cpp
++++ b/libs/drape_frontend/tile_utils.cpp
+@@ -12,7 +12,7 @@ CoverageResult CalcTilesCoverage(m2::RectD const & rect, int targetZoom,
+                                  std::function<void(int, int)> const & processTile)
+ {
+   ASSERT_GREATER(targetZoom, 0, ());
+-  double const rectSize = mercator::Bounds::kRangeX / (1 << (targetZoom - 1));
++  double const rectSize = GetTileSizeGlobal(targetZoom);
+ 
+   CoverageResult result;
+   result.m_minTileX = static_cast<int>(floor(rect.minX() / rectSize));
+@@ -44,7 +44,7 @@ int ClipTileZoomByMaxDataZoom(int zoom)
+ TileKey GetTileKeyByPoint(m2::PointD const & pt, int zoom)
+ {
+   ASSERT_GREATER(zoom, 0, ());
+-  double const rectSize = mercator::Bounds::kRangeX / (1 << (zoom - 1));
++  double const rectSize = GetTileSizeGlobal(zoom);
+   return TileKey(static_cast<int>(floor(pt.x / rectSize)), static_cast<int>(floor(pt.y / rectSize)), zoom);
+ }
+ }  // namespace df
+diff --git a/libs/drape_frontend/user_mark_generator.cpp b/libs/drape_frontend/user_mark_generator.cpp
+index c76a149..8af311f 100644
+--- a/libs/drape_frontend/user_mark_generator.cpp
++++ b/libs/drape_frontend/user_mark_generator.cpp
+@@ -122,7 +122,7 @@ void UserMarkGenerator::UpdateIndex(kml::MarkGroupId groupId)
+         continue;
+ 
+       // Process spline by segments that are no longer than tile size.
+-      double const maxLength = mercator::Bounds::kRangeX / (1 << (zoomLevel - 1));
++      double const maxLength = GetTileSizeGlobal(zoomLevel);
+ 
+       for (auto const & spline : params.m_splines)
+       {
+diff --git a/libs/i18n/localisation_translation.cpp b/libs/i18n/localisation_translation.cpp
+index d140c18..b9b6e6d 100644
+--- a/libs/i18n/localisation_translation.cpp
++++ b/libs/i18n/localisation_translation.cpp
+@@ -6,6 +6,10 @@
+ #include "i18n/string_utf8_multilang.hpp"
+ #include "i18n/transliteration.hpp"
+ 
++#include <map>
++#include <mutex>
++#include <utility>
++
+ namespace localisation
+ {
+ using namespace std;
+@@ -85,7 +89,9 @@ string TranslatedFeatureType(string const translationKey)
+   return platform::GetLocalizedTypeName(translationKey);
+ }
+ 
+-string TranslatedRegionName(storage::CountryId const countryId)
++namespace
++{
++string LoadTranslatedRegionName(storage::CountryId const & countryId)
+ {
+   auto nameGetter = platform::GetTextByIdFactoryForRegion(platform::TextSource::Countries, countryId);
+ 
+@@ -102,6 +108,20 @@ string TranslatedRegionName(storage::CountryId const countryId)
+ 
+   return {};
+ }
++}  // namespace
++
++string TranslatedRegionName(storage::CountryId const countryId)
++{
++  // Loading a name means parsing a file with the names of all regions. The search needs the same few for every result.
++  static std::mutex mutex;
++  static std::map<std::pair<LanguageCode, storage::CountryId>, string> names;
++
++  std::lock_guard<std::mutex> lock(mutex);
++  auto const [it, isNew] = names.try_emplace({GetMapLanguageCode(), countryId});
++  if (isNew)
++    it->second = LoadTranslatedRegionName(countryId);
++  return it->second;
++}
+ 
+ string TranslatedBrand(string const translationKey)
+ {
+diff --git a/libs/indexer/CMakeLists.txt b/libs/indexer/CMakeLists.txt
+index 67bafbe..b5a4f86 100644
+--- a/libs/indexer/CMakeLists.txt
++++ b/libs/indexer/CMakeLists.txt
+@@ -185,3 +185,8 @@ target_link_libraries(${PROJECT_NAME}
+ )
+ 
+ omim_add_test_subdirectory(indexer_tests)
++
++option(CATEGORIES_IN_SYSTEM_LANGUAGE_ONLY "Load names of search categories only in English and the system language" OFF)
++if(CATEGORIES_IN_SYSTEM_LANGUAGE_ONLY)
++  target_compile_definitions(${PROJECT_NAME} PRIVATE CATEGORIES_IN_SYSTEM_LANGUAGE_ONLY)
++endif()
+diff --git a/libs/indexer/categories_holder.cpp b/libs/indexer/categories_holder.cpp
+index ce7262b..e0fefa3 100644
+--- a/libs/indexer/categories_holder.cpp
++++ b/libs/indexer/categories_holder.cpp
+@@ -117,11 +117,11 @@ void ProcessCategory(std::string_view line, std::vector<std::string> & groups, s
+ int8_t constexpr CategoriesHolder::kEnglishCode;
+ int8_t constexpr CategoriesHolder::kUnsupportedLocaleCode;
+ 
+-CategoriesHolder::CategoriesHolder(std::unique_ptr<Reader> && reader)
++CategoriesHolder::CategoriesHolder(std::unique_ptr<Reader> && reader, std::vector<int8_t> const & locales)
+ {
+   ReaderStreamBuf buffer(std::move(reader));
+   std::istream s(&buffer);
+-  LoadFromStream(s);
++  LoadFromStream(s, locales);
+ 
+ #if defined(DEBUG)
+   for (auto const & entry : kLocaleMapping)
+@@ -190,7 +190,7 @@ bool CategoriesHolder::ValidKeyToken(strings::UniString const & s)
+  * <translation>        ::= translation into corresponding language
+  * <lang>               ::= 'en'|'cs'|'sk'|'de'|'es'|'fr'|'it'|'ja' etc.
+  */
+-void CategoriesHolder::LoadFromStream(std::istream & s)
++void CategoriesHolder::LoadFromStream(std::istream & s, std::vector<int8_t> const & locales)
+ {
+   m_type2cat.clear();
+   m_name2type.Clear();
+@@ -202,11 +202,30 @@ void CategoriesHolder::LoadFromStream(std::istream & s)
+   std::vector<uint32_t> types;
+   std::vector<std::string> currentGroups;
+ 
++  // Names of the locales to load, for skipping the other lines (most of the file) before any parsing.
++  std::vector<std::string_view> localeNames;
++  if (!locales.empty())
++    for (auto const & entry : kLocaleMapping)
++      if (entry.m_code == kEnglishCode || std::find(locales.begin(), locales.end(), entry.m_code) != locales.end())
++        localeNames.push_back(entry.m_name);
++
+   int lineNumber = 0;
+   while (s.good())
+   {
+     ++lineNumber;
+     getline(s, line);
++
++    if (!localeNames.empty() && state == EParseLanguages)
++    {
++      auto const colon = line.find(':');
++      if (colon != std::string::npos &&
++          std::find(localeNames.begin(), localeNames.end(), std::string_view(line).substr(0, colon)) ==
++              localeNames.end())
++      {
++        continue;
++      }
++    }
++
+     strings::Trim(line);
+     // Allow for comments starting with '#' character.
+     if (!line.empty() && line[0] == '#')
+diff --git a/libs/indexer/categories_holder.hpp b/libs/indexer/categories_holder.hpp
+index decb050..c857fb3 100644
+--- a/libs/indexer/categories_holder.hpp
++++ b/libs/indexer/categories_holder.hpp
+@@ -116,7 +116,8 @@ public:
+       {"zh-Hant", kTraditionalChineseCode},
+   }};
+ 
+-  explicit CategoriesHolder(std::unique_ptr<Reader> && reader);
++  /// @param locales Codes of the locales to load, all when empty. English is always loaded.
++  explicit CategoriesHolder(std::unique_ptr<Reader> && reader, std::vector<int8_t> const & locales = {});
+ 
+   template <class ToDo>
+   void ForEachCategory(ToDo && toDo) const
+@@ -195,7 +196,7 @@ public:
+   static std::string MapIntegerToLocale(int8_t code);
+ 
+ private:
+-  void LoadFromStream(std::istream & s);
++  void LoadFromStream(std::istream & s, std::vector<int8_t> const & locales);
+   void AddCategory(Category & cat, std::vector<uint32_t> & types);
+   static bool ValidKeyToken(strings::UniString const & s);
+ };
+diff --git a/libs/indexer/categories_holder_loader.cpp b/libs/indexer/categories_holder_loader.cpp
+index d381879..159ba16 100644
+--- a/libs/indexer/categories_holder_loader.cpp
++++ b/libs/indexer/categories_holder_loader.cpp
+@@ -1,13 +1,24 @@
+ #include "categories_holder.hpp"
+ 
++#include "i18n/localisation.hpp"
++
+ #include "coding/reader.hpp"
+ 
+ #include "platform/platform.hpp"
++#include "platform/preferred_languages.hpp"
+ 
+ #include "defines.hpp"
+ 
+ CategoriesHolder const & GetDefaultCategories()
+ {
++#ifdef CATEGORIES_IN_SYSTEM_LANGUAGE_ONLY
++  // Loading all languages takes seconds on slow devices, and the search only looks at these and English.
++  static CategoriesHolder const instance(
++      GetPlatform().GetReader(SEARCH_CATEGORIES_FILE_NAME),
++      {CategoriesHolder::MapLocaleToInteger(localisation::GetMapLanguageCode()),
++       CategoriesHolder::MapLocaleToInteger(languages::GetCurrentNorm())});
++#else
+   static CategoriesHolder const instance(GetPlatform().GetReader(SEARCH_CATEGORIES_FILE_NAME));
++#endif
+   return instance;
+ }
+diff --git a/libs/map/everywhere_search_params.hpp b/libs/map/everywhere_search_params.hpp
+index 304dc38..94f5012 100644
+--- a/libs/map/everywhere_search_params.hpp
++++ b/libs/map/everywhere_search_params.hpp
+@@ -20,6 +20,11 @@ struct EverywhereSearchParams
+   std::string m_inputLocale;
+   std::optional<std::chrono::steady_clock::duration> m_timeout;
+   bool m_isCategory = false;
++  bool m_suggestsEnabled = true;
++  /// Only consider this many places closest to the user or the viewport center, see SearchParams. 0 for the default.
++  size_t m_nearestOnly = 0;
++  /// See SearchParams. 0 for the default.
++  size_t m_maxCandidates = 0;
+ 
+   OnResults m_onResults;
+ };
+diff --git a/libs/map/framework.cpp b/libs/map/framework.cpp
+index ba63393..79847e5 100644
+--- a/libs/map/framework.cpp
++++ b/libs/map/framework.cpp
+@@ -366,7 +366,7 @@ Framework::Framework(FrameworkParams const & params, bool loadMaps)
+   m_stringsBundle.SetDefaultString("core_my_position", "My Position");
+   m_stringsBundle.SetDefaultString("postal_code", "Postal Code");
+ 
+-  m_featuresFetcher.InitClassificator();
++  // SetCurrentStyle() above has loaded the classificator.
+   m_featuresFetcher.SetOnMapDeregisteredCallback(bind(&Framework::OnMapDeregistered, this, _1));
+   LOG(LDEBUG, ("Classificator initialized"));
+ 
+diff --git a/libs/map/routing_manager.hpp b/libs/map/routing_manager.hpp
+index 45d6c1b..f6b4a5c 100644
+--- a/libs/map/routing_manager.hpp
++++ b/libs/map/routing_manager.hpp
+@@ -170,6 +170,9 @@ public:
+   bool DisableFollowMode();
+   kml::TrackId SaveRoute();
+ 
++  /// Extra positions between location updates make the arrow move smoothly, but redraw the map several times a second.
++  void EnablePositionExtrapolation(bool enable) { m_extrapolator.Enable(enable); }
++
+   void SetAutoReroute(bool autoReroute) { m_routingSession.SetAutoReroute(autoReroute); }
+ 
+   bool AutoReroute() { return m_routingSession.AutoReroute(); }
+diff --git a/libs/map/search_api.cpp b/libs/map/search_api.cpp
+index 826ba75..427bfb5 100644
+--- a/libs/map/search_api.cpp
++++ b/libs/map/search_api.cpp
+@@ -185,9 +185,19 @@ bool SearchAPI::SearchEverywhere(EverywhereSearchParams params)
+   p.m_mode = Mode::Everywhere;
+   p.m_position = m_delegate.GetCurrentPosition();
+   SetViewportIfPossible(p);  // Search request will be delayed if viewport is not available.
+-  p.m_maxNumResults = SearchParams::kDefaultNumResultsEverywhere;
+-  p.m_suggestsEnabled = true;
+-  p.m_needAddress = true;
++  p.m_maxNumResults = std::max<size_t>(params.m_nearestOnly, SearchParams::kDefaultNumResultsEverywhere);
++  p.m_nearestOnly = params.m_nearestOnly;
++  p.m_maxCandidates = params.m_maxCandidates;
++  if (p.m_maxCandidates > 0)
++  {
++    // Looking for a house number means reading the surroundings of every street with a similar name: "6th Ave" has
++    // hundreds in a big city.
++    p.m_filteringParams.m_streetSearchRadiusM = 1500;
++    p.m_filteringParams.m_maxStreetsCount = 40;
++  }
++  p.m_suggestsEnabled = params.m_suggestsEnabled;
++  // Finding the address is most of the work, and takes a moment for each place in a dense city.
++  p.m_needAddress = params.m_nearestOnly == 0;
+   p.m_needHighlighting = true;
+   p.m_categorialRequest = params.m_isCategory;
+   if (params.m_timeout)
+diff --git a/libs/platform/CMakeLists.txt b/libs/platform/CMakeLists.txt
+index 8417a76..d09dd35 100644
+--- a/libs/platform/CMakeLists.txt
++++ b/libs/platform/CMakeLists.txt
+@@ -97,18 +97,20 @@ else() # neither iPhone nor Android
+   # Find bash first, on Windows it can be either in Git or in WSL
+   find_program(BASH bash REQUIRED HINTS "$ENV{ProgramFiles}/Git/bin")
+   # Generate version header file.
+-  execute_process(COMMAND "${BASH}" tools/unix/version.sh qt_version
+-    WORKING_DIRECTORY ${CMAKE_SOURCE_DIR}
+-    OUTPUT_VARIABLE OM_VERSION
+-    OUTPUT_STRIP_TRAILING_WHITESPACE
+-    COMMAND_ERROR_IS_FATAL ANY
+-  )
+-  execute_process(COMMAND "${BASH}" tools/unix/version.sh qt_int_version
+-    WORKING_DIRECTORY ${CMAKE_SOURCE_DIR}
+-    OUTPUT_VARIABLE OM_INT_VERSION
+-    OUTPUT_STRIP_TRAILING_WHITESPACE
+-    COMMAND_ERROR_IS_FATAL ANY
+-  )
++  if (NOT DEFINED OM_VERSION OR NOT DEFINED OM_INT_VERSION)
++    execute_process(COMMAND "${BASH}" tools/unix/version.sh qt_version
++      WORKING_DIRECTORY ${OMIM_ROOT}
++      OUTPUT_VARIABLE OM_VERSION
++      OUTPUT_STRIP_TRAILING_WHITESPACE
++      COMMAND_ERROR_IS_FATAL ANY
++    )
++    execute_process(COMMAND "${BASH}" tools/unix/version.sh qt_int_version
++      WORKING_DIRECTORY ${OMIM_ROOT}
++      OUTPUT_VARIABLE OM_INT_VERSION
++      OUTPUT_STRIP_TRAILING_WHITESPACE
++      COMMAND_ERROR_IS_FATAL ANY
++    )
++  endif()
+   configure_file("${CMAKE_CURRENT_SOURCE_DIR}/platform_qt_version.cpp.in"
+                  "${CMAKE_CURRENT_BINARY_DIR}/platform_qt_version.cpp"
+                   @ONLY)
+diff --git a/libs/platform/constants.hpp b/libs/platform/constants.hpp
+index 29a00b3..9ce4c62 100644
+--- a/libs/platform/constants.hpp
++++ b/libs/platform/constants.hpp
+@@ -2,6 +2,6 @@
+ 
+ #include <cstdint>
+ 
+-constexpr uint32_t READER_CHUNK_LOG_SIZE = 10;  // 1024 bytes pages
++constexpr uint32_t READER_CHUNK_LOG_SIZE = 12;  // 4096 bytes pages, like the ones of the system
+ constexpr uint32_t READER_CHUNK_LOG_COUNT =
+-    12;  // 2^12 = 4096 pages count, hence 4M size cache overall (for data files only)
++    10;  // 2^10 = 1024 pages count, hence 4M size cache overall (for data files only)
+diff --git a/libs/routing/index_graph.cpp b/libs/routing/index_graph.cpp
+index 9f4a59c..3ef89f4 100644
+--- a/libs/routing/index_graph.cpp
++++ b/libs/routing/index_graph.cpp
+@@ -197,6 +197,7 @@ optional<JointEdge> IndexGraph::GetJointEdgeByLastPoint(Segment const & parent,
+ 
+ void IndexGraph::Build(uint32_t numJoints)
+ {
++  m_roadIndex.Finish();
+   m_jointIndex.Build(m_roadIndex, numJoints);
+ }
+ 
+diff --git a/libs/routing/index_graph.hpp b/libs/routing/index_graph.hpp
+index ab1cb05..7d0d225 100644
+--- a/libs/routing/index_graph.hpp
++++ b/libs/routing/index_graph.hpp
+@@ -87,7 +87,7 @@ public:
+   Joint::Id GetJointId(RoadPoint const & rp) const { return m_roadIndex.GetJointId(rp); }
+ 
+   bool IsRoad(uint32_t featureId) const { return m_roadIndex.IsRoad(featureId); }
+-  RoadJointIds const & GetRoad(uint32_t featureId) const { return m_roadIndex.GetRoad(featureId); }
++  RoadJointIds GetRoad(uint32_t featureId) const { return m_roadIndex.GetRoad(featureId); }
+   RoadGeometry const & GetRoadGeometry(uint32_t featureId) const { return m_geometry->GetRoad(featureId); }
+ 
+   Geometry & GetGeometry() const { return *m_geometry; }
+diff --git a/libs/routing/index_graph_loader.cpp b/libs/routing/index_graph_loader.cpp
+index f07674c..9965520 100644
+--- a/libs/routing/index_graph_loader.cpp
++++ b/libs/routing/index_graph_loader.cpp
+@@ -212,7 +212,7 @@ bool ReadRoadAccessFromMwm(MwmValue const & mwmValue, VehicleType vehicleType, R
+   try
+   {
+     auto const reader = mwmValue.m_cont.GetReader(ROAD_ACCESS_FILE_TAG);
+-    ReaderSource src(reader);
++    BufferedReaderSource src(reader);
+     RoadAccessSerializer::Deserialize(src, vehicleType, roadAccess);
+     return true;
+   }
+@@ -233,7 +233,7 @@ bool ReadRoadPenaltyFromMwm(MwmValue const & mwmValue, VehicleType vehicleType,
+   try
+   {
+     auto const reader = mwmValue.m_cont.GetReader(ROAD_PENALTY_FILE_TAG);
+-    ReaderSource src(reader);
++    BufferedReaderSource src(reader);
+ 
+     // Read number of vehicle types
+     uint32_t numVehicleTypes = ReadPrimitiveFromSource<uint32_t>(src);
+@@ -282,7 +282,7 @@ unique_ptr<IndexGraphLoader> IndexGraphLoader::Create(VehicleType vehicleType, b
+ void DeserializeIndexGraph(MwmValue const & mwmValue, VehicleType vehicleType, IndexGraph & graph)
+ {
+   FilesContainerR::TReader reader(mwmValue.m_cont.GetReader(ROUTING_FILE_TAG));
+-  ReaderSource<FilesContainerR::TReader> src(reader);
++  BufferedReaderSource<FilesContainerR::TReader> src(reader);
+ 
+   IndexGraphSerializer::Deserialize(graph, src, GetVehicleMask(vehicleType));
+ 
+diff --git a/libs/routing/index_graph_serialization.cpp b/libs/routing/index_graph_serialization.cpp
+index 175be22..16c0666 100644
+--- a/libs/routing/index_graph_serialization.cpp
++++ b/libs/routing/index_graph_serialization.cpp
+@@ -8,8 +8,6 @@ namespace routing
+ {
+ // static
+ uint8_t constexpr IndexGraphSerializer::kLastVersion;
+-uint32_t constexpr IndexGraphSerializer::JointsFilter::kEmptyEntry;
+-uint32_t constexpr IndexGraphSerializer::JointsFilter::kPushedEntry;
+ 
+ // IndexGraphSerializer::SectionSerializer ---------------------------------------------------------
+ void IndexGraphSerializer::SectionSerializer::PreSerialize(
+@@ -43,30 +41,6 @@ void IndexGraphSerializer::SectionSerializer::PreSerialize(
+   }
+ }
+ 
+-// IndexGraphSerializer::JointsFilter --------------------------------------------------------------
+-void IndexGraphSerializer::JointsFilter::Push(Joint::Id jointIdInFile, RoadPoint const & rp)
+-{
+-  CHECK_LESS(jointIdInFile, m_entries.size(), ());
+-
+-  auto & entry = m_entries[jointIdInFile];
+-  switch (entry.first)
+-  {
+-  case kEmptyEntry:
+-    // Keep RoadPoint here until second RoadPoint with same Joint::Id comes.
+-    // If second point does not come, it is redundant Joint that should be filtered.
+-    entry.first = rp.GetFeatureId();
+-    entry.second.pointId = rp.GetPointId();
+-    break;
+-  case kPushedEntry: m_graph.PushFromSerializer(entry.second.jointId, rp); break;
+-  default:
+-    m_graph.PushFromSerializer(m_count, RoadPoint(entry.first /* featureId */, entry.second.pointId));
+-    m_graph.PushFromSerializer(m_count, rp);
+-    entry.first = kPushedEntry;
+-    entry.second.jointId = m_count;
+-    ++m_count;
+-  }
+-}
+-
+ // IndexGraphSerializer ----------------------------------------------------------------------------
+ // static
+ VehicleMask IndexGraphSerializer::GetRoadMask(ankerl::unordered_dense::map<uint32_t, VehicleMask> const & masks,
+diff --git a/libs/routing/index_graph_serialization.hpp b/libs/routing/index_graph_serialization.hpp
+index 58635bb..707bbb1 100644
+--- a/libs/routing/index_graph_serialization.hpp
++++ b/libs/routing/index_graph_serialization.hpp
+@@ -62,8 +62,66 @@ public:
+     Header header;
+     header.Deserialize(src);
+ 
+-    JointsFilter jointsFilter(graph, header.GetNumJoints());
++    // Some joints have only one road left, because the others are in skipped sections or for other vehicles. They are
++    // redundant. Joint ids of the rest become a new continuous series of numbers.
++    //
++    // This reads everything twice, to find redundant joints first. In exchange the graph gets its roads in order, and
++    // doesn't need any temporary storage for them.
++    Joint::Id constexpr kNoRoads = Joint::kInvalidId;
++    Joint::Id constexpr kOneRoad = kNoRoads - 1;
++    Joint::Id constexpr kManyRoads = kNoRoads - 2;
++    std::vector<Joint::Id> newIds(header.GetNumJoints(), kNoRoads);
++
++    Source firstPass = src;
++    ForEachJointPoint(firstPass, header, requiredMask, [&newIds](Joint::Id jointId, RoadPoint const &)
++    {
++      CHECK_LESS(jointId, newIds.size(), ());
++      auto & id = newIds[jointId];
++      id = id == kNoRoads ? kOneRoad : kManyRoads;
++    });
++
++    Joint::Id count = 0;
++    ForEachJointPoint(src, header, requiredMask, [&](Joint::Id jointId, RoadPoint const & rp)
++    {
++      auto & id = newIds[jointId];
++      if (id == kOneRoad)
++        return;
++      if (id == kManyRoads)
++        id = count++;
++      graph.PushFromSerializer(id, rp);
++    });
++
++    newIds = {};
++    graph.Build(count);
++  }
++
++  template <class Source>
++  static uint32_t DeserializeNumRoads(Source & src, VehicleMask requiredMask)
++  {
++    Header header;
++    header.Deserialize(src);
++
++    uint32_t numRoads = 0;
++    for (uint32_t i = 0; i < header.GetNumSections(); ++i)
++    {
++      Section const & section = header.GetSection(i);
++      VehicleMask const mask = section.GetMask();
+ 
++      if (mask & requiredMask)
++        numRoads += section.GetNumRoads();
++
++      src.Skip(section.GetSize());
++    }
++
++    return numRoads;
++  }
++
++private:
++  class Header;
++
++  template <class Source, class Fn>
++  static void ForEachJointPoint(Source & src, Header const & header, VehicleMask requiredMask, Fn && fn)
++  {
+     for (uint32_t i = 0; i < header.GetNumSections(); ++i)
+     {
+       Section const & section = header.GetSection(i);
+@@ -104,7 +162,7 @@ public:
+                                              ", mask =", mask, ", pointId =", pointId, ", featureId =", featureId));
+           }
+ 
+-          jointsFilter.Push(jointId, RoadPoint(featureId, pointId));
++          fn(jointId, RoadPoint(featureId, pointId));
+         }
+       }
+ 
+@@ -120,32 +178,8 @@ public:
+                                          expectedEndPos, "section size =", section.GetSize()));
+       }
+     }
+-
+-    graph.Build(jointsFilter.GetCount());
+-  }
+-
+-  template <class Source>
+-  static uint32_t DeserializeNumRoads(Source & src, VehicleMask requiredMask)
+-  {
+-    Header header;
+-    header.Deserialize(src);
+-
+-    uint32_t numRoads = 0;
+-    for (uint32_t i = 0; i < header.GetNumSections(); ++i)
+-    {
+-      Section const & section = header.GetSection(i);
+-      VehicleMask const mask = section.GetMask();
+-
+-      if (mask & requiredMask)
+-        numRoads += section.GetNumRoads();
+-
+-      src.Skip(section.GetSize());
+-    }
+-
+-    return numRoads;
+   }
+ 
+-private:
+   static uint8_t constexpr kLastVersion = 0;
+   static uint8_t constexpr kNewJointIdBit = 0;
+   static uint8_t constexpr kRepeatJointIdBit = 1;
+@@ -316,48 +350,6 @@ private:
+     Joint::Id m_count;
+   };
+ 
+-  // JointsFilter has two goals:
+-  //
+-  // 1. Deserialization skips some sections.
+-  //    Therefore one skips some joint ids from a continuous series of numbers [0, numJoints).
+-  //    JointsFilter converts loaded joint ids to a new continuous series of numbers [0,
+-  //    numLoadedJoints).
+-  //
+-  // 2. Some joints connect roads from different models.
+-  //    E.g. 2 roads joint: all vehicles road + pedestrian road.
+-  //    If one loads car roads only, pedestrian roads should be skipped,
+-  //    so joint would have only point from all vehicles road.
+-  //    JointsFilter filters such redundant joints.
+-  class JointsFilter final
+-  {
+-  public:
+-    JointsFilter(IndexGraph & graph, Joint::Id numJoints) : m_graph(graph)
+-    {
+-      m_entries.assign(numJoints, {kEmptyEntry, {0}});
+-    }
+-
+-    void Push(Joint::Id jointIdInFile, RoadPoint const & rp);
+-    Joint::Id GetCount() const { return m_count; }
+-
+-  private:
+-    static auto constexpr kEmptyEntry = std::numeric_limits<uint32_t>::max();
+-    static auto constexpr kPushedEntry = std::numeric_limits<uint32_t>::max() - 1;
+-
+-    // Joints number is large.
+-    // Therefore point id and joint id are stored in same space to save some memory.
+-    union Point
+-    {
+-      uint32_t pointId;
+-      Joint::Id jointId;
+-    };
+-
+-    static_assert(std::is_integral<Joint::Id>::value, "Joint::Id should be integral type");
+-
+-    IndexGraph & m_graph;
+-    Joint::Id m_count = 0;
+-    std::vector<std::pair<uint32_t, Point>> m_entries;
+-  };
+-
+   class SectionSerializer final
+   {
+   public:
+diff --git a/libs/routing/index_router.cpp b/libs/routing/index_router.cpp
+index 6dcd8dd..02cdad2 100644
+--- a/libs/routing/index_router.cpp
++++ b/libs/routing/index_router.cpp
+@@ -713,6 +713,9 @@ RouterResultCode IndexRouter::CalculateSubrouteJointsMode(IndexGraphStarter & st
+   AStarAlgorithm<Vertex, Edge, Weight>::Params<Visitor, AStarLengthChecker> params(
+       jointStarter, jointStarter.GetStartJoint(), jointStarter.GetFinishJoint(), delegate.GetCancellable(),
+       std::move(visitor), AStarLengthChecker(starter));
++  // Ferries and steep descents are faster than the heuristic expects, see PedestrianModel and BicycleModel.
++  if (m_vehicleType == VehicleType::Pedestrian || m_vehicleType == VehicleType::Bicycle)
++    params.m_badReducedWeight = [](Weight const &, Weight const &) { return false; };
+ 
+   RoutingResult<Vertex, Weight> routingResult;
+   RouterResultCode const result = FindPath<Vertex, Edge, Weight>(params, {} /* mwmIds */, routingResult);
+diff --git a/libs/routing/road_index.cpp b/libs/routing/road_index.cpp
+index 9f8da25..0783ae7 100644
+--- a/libs/routing/road_index.cpp
++++ b/libs/routing/road_index.cpp
+@@ -1,18 +1,56 @@
+ #include "routing/road_index.hpp"
+ 
++#include <tuple>
++
+ namespace routing
+ {
+ void RoadIndex::Import(std::vector<Joint> const & joints)
+ {
++  std::vector<std::pair<RoadPoint, Joint::Id>> points;
+   for (Joint::Id jointId = 0; jointId < joints.size(); ++jointId)
+   {
+     Joint const & joint = joints[jointId];
+     for (uint32_t i = 0; i < joint.GetSize(); ++i)
+-    {
+-      RoadPoint const & entry = joint.GetEntry(i);
+-      RoadJointIds & roadJoints = m_roads[entry.GetFeatureId()];
+-      roadJoints.AddJoint(entry.GetPointId(), jointId);
+-    }
++      points.emplace_back(joint.GetEntry(i), jointId);
+   }
++  std::sort(points.begin(), points.end());
++
++  for (auto const & [point, jointId] : points)
++    PushFromSerializer(jointId, point);
++}
++
++void RoadIndex::PushFromSerializer(Joint::Id jointId, RoadPoint const & rp)
++{
++  ASSERT_NOT_EQUAL(jointId, Joint::kInvalidId, ());
++
++  if (m_roads.empty() || m_roads.back().m_featureId != rp.GetFeatureId())
++    m_roads.push_back({rp.GetFeatureId(), base::asserted_cast<uint32_t>(m_jointIds.size()), 0});
++
++  auto & road = m_roads.back();
++  CHECK(road.m_size == 0 || m_points.back() < rp.GetPointId(), ("Joints must be sorted", rp));
++  m_points.push_back(base::checked_cast<RoadJointIds::PointId>(rp.GetPointId()));
++  m_jointIds.push_back(jointId);
++  ++road.m_size;
++}
++
++void RoadIndex::Finish()
++{
++  // Roads are sorted inside the sections of a file. There's one for each combination of vehicles.
++  auto const less = [](Road const & a, Road const & b) { return a.m_featureId < b.m_featureId; };
++  if (!std::is_sorted(m_roads.begin(), m_roads.end(), less))
++    std::sort(m_roads.begin(), m_roads.end(), less);
++  m_roads.shrink_to_fit();
++  m_points.shrink_to_fit();
++  m_jointIds.shrink_to_fit();
++
++  m_buckets.clear();
++  if (m_roads.empty())
++    return;
++
++  m_buckets.assign((m_roads.back().m_featureId >> kBucketBits) + 2, 0);
++  for (auto const & road : m_roads)
++    ++m_buckets[(road.m_featureId >> kBucketBits) + 1];
++  for (size_t i = 1; i < m_buckets.size(); ++i)
++    m_buckets[i] += m_buckets[i - 1];
+ }
+ }  // namespace routing
+diff --git a/libs/routing/road_index.hpp b/libs/routing/road_index.hpp
+index e295f1d..51b28fd 100644
+--- a/libs/routing/road_index.hpp
++++ b/libs/routing/road_index.hpp
+@@ -11,126 +11,86 @@
+ #include <utility>
+ #include <vector>
+ 
+-#include "3party/ankerl/unordered_dense.h"
+-
+ namespace routing
+ {
++/// Joints of one road. Refers to data in RoadIndex.
+ class RoadJointIds final
+ {
+ public:
+-  void Init(uint32_t maxPointId)
+-  {
+-    m_jointIds.clear();
+-    m_jointIds.reserve(maxPointId + 1);
+-  }
+-
+-  Joint::Id GetJointId(uint32_t pointId) const
+-  {
+-    if (pointId < m_jointIds.size())
+-      return m_jointIds[pointId];
+-
+-    return Joint::kInvalidId;
+-  }
+-
+-  Joint::Id GetEndingJointId() const
+-  {
+-    if (m_jointIds.empty())
+-      return Joint::kInvalidId;
++  using PointId = uint16_t;
+ 
+-    ASSERT_NOT_EQUAL(m_jointIds.back(), Joint::kInvalidId, ());
+-    return m_jointIds.back();
+-  }
++  /// @param points Increasing ids of the points that are joints
++  RoadJointIds(PointId const * points, Joint::Id const * jointIds, uint32_t size)
++    : m_points(points)
++    , m_jointIds(jointIds)
++    , m_size(size)
++  {}
+ 
+-  void AddJoint(uint32_t pointId, Joint::Id jointId)
++  Joint::Id GetJointId(uint32_t pointId) const
+   {
+-    ASSERT_NOT_EQUAL(jointId, Joint::kInvalidId, ());
+-
+-    if (pointId >= m_jointIds.size())
+-      m_jointIds.insert(m_jointIds.end(), pointId + 1 - m_jointIds.size(), Joint::kInvalidId);
+-
+-    ASSERT_EQUAL(m_jointIds[pointId], Joint::kInvalidId, ());
+-    m_jointIds[pointId] = jointId;
++    // Most roads have a few joints, but the longest have thousands.
++    auto const end = m_points + m_size;
++    auto const it = m_size < 8 ? std::find(m_points, end, pointId) : std::lower_bound(m_points, end, pointId);
++    return it != end && *it == pointId ? m_jointIds[it - m_points] : Joint::kInvalidId;
+   }
+ 
+-  uint32_t GetJointsNumber() const
+-  {
+-    uint32_t count = 0;
+-
+-    for (Joint::Id const jointId : m_jointIds)
+-      if (jointId != Joint::kInvalidId)
+-        ++count;
++  Joint::Id GetEndingJointId() const { return m_size == 0 ? Joint::kInvalidId : m_jointIds[m_size - 1]; }
+ 
+-    return count;
+-  }
++  uint32_t GetJointsNumber() const { return m_size; }
+ 
+   template <typename F>
+   void ForEachJoint(F && f) const
+   {
+-    for (uint32_t pointId = 0; pointId < m_jointIds.size(); ++pointId)
+-    {
+-      Joint::Id const jointId = m_jointIds[pointId];
+-      if (jointId != Joint::kInvalidId)
+-        f(pointId, jointId);
+-    }
++    for (uint32_t i = 0; i < m_size; ++i)
++      f(static_cast<uint32_t>(m_points[i]), m_jointIds[i]);
+   }
+ 
+   std::pair<Joint::Id, uint32_t> FindNeighbor(uint32_t pointId, bool forward, uint32_t pointsNumber) const
+   {
+     CHECK_GREATER_OR_EQUAL(pointsNumber, 2, ("Number of points of road should be greater or equal 2"));
+ 
+-    uint32_t index = 0;
++    auto const end = m_points + m_size;
+     if (forward)
+     {
+-      for (index = pointId + 1; index < pointsNumber; ++index)
+-      {
+-        Joint::Id const jointId = GetJointId(index);
+-        if (jointId != Joint::kInvalidId)
+-          return {jointId, index};
+-      }
++      auto const it = std::upper_bound(m_points, end, pointId);
++      if (it != end && *it < pointsNumber)
++        return {m_jointIds[it - m_points], *it};
+     }
+     else
+     {
+-      for (index = std::min(pointId, pointsNumber) - 1; index < pointsNumber; --index)
+-      {
+-        Joint::Id const jointId = GetJointId(index);
+-        if (jointId != Joint::kInvalidId)
+-          return {jointId, index};
+-      }
++      auto const it = std::lower_bound(m_points, end, std::min(pointId, pointsNumber));
++      if (it != m_points)
++        return {m_jointIds[it - m_points - 1], *(it - 1)};
+     }
+ 
+     // Return the end or start of road, depends on forward flag.
+-    index = forward ? pointsNumber - 1 : 0;
+-    return {Joint::kInvalidId, index};
++    return {Joint::kInvalidId, forward ? pointsNumber - 1 : 0};
+   }
+ 
+ private:
+-  // Joint ids indexed by point id.
+-  // If some point id doesn't match any joint id, this vector contains Joint::kInvalidId.
+-  std::vector<Joint::Id> m_jointIds;
++  PointId const * m_points;
++  Joint::Id const * m_jointIds;
++  uint32_t m_size;
+ };
+ 
++/// Joints of all roads, in a few big arrays: a map has hundreds of thousands of roads, and separate allocations for each
++/// take several times the memory of what's in them.
+ class RoadIndex final
+ {
+ public:
+   void Import(std::vector<Joint> const & joints);
+ 
+-  void AddJoint(RoadPoint const & rp, Joint::Id jointId)
+-  {
+-    m_roads[rp.GetFeatureId()].AddJoint(rp.GetPointId(), jointId);
+-  }
++  /// Joints of one road must come one after another, with increasing point ids. Call Finish() after the last one.
++  void PushFromSerializer(Joint::Id jointId, RoadPoint const & rp);
++  void Finish();
+ 
+-  bool IsRoad(uint32_t featureId) const { return m_roads.count(featureId) != 0; }
++  bool IsRoad(uint32_t featureId) const { return Find(featureId) != nullptr; }
+ 
+-  RoadJointIds const & GetRoad(uint32_t featureId) const
++  RoadJointIds GetRoad(uint32_t featureId) const
+   {
+-    auto const & it = m_roads.find(featureId);
+-    CHECK(it != m_roads.cend(), ("Feature id:", featureId));
+-    return it->second;
+-  }
+-
+-  void PushFromSerializer(Joint::Id jointId, RoadPoint const & rp)
+-  {
+-    m_roads[rp.GetFeatureId()].AddJoint(rp.GetPointId(), jointId);
++    auto const * road = Find(featureId);
++    CHECK(road, ("Feature id:", featureId));
++    return GetJointIds(*road);
+   }
+ 
+   // Find nearest point with normal joint id.
+@@ -144,22 +104,51 @@ public:
+ 
+   Joint::Id GetJointId(RoadPoint const & rp) const
+   {
+-    auto const it = m_roads.find(rp.GetFeatureId());
+-    if (it == m_roads.end())
+-      return Joint::kInvalidId;
+-
+-    return it->second.GetJointId(rp.GetPointId());
++    auto const * road = Find(rp.GetFeatureId());
++    return road ? GetJointIds(*road).GetJointId(rp.GetPointId()) : Joint::kInvalidId;
+   }
+ 
+   template <typename F>
+   void ForEachRoad(F && f) const
+   {
+-    for (auto const & it : m_roads)
+-      f(it.first, it.second);
++    for (auto const & road : m_roads)
++      f(road.m_featureId, GetJointIds(road));
+   }
+ 
+ private:
+-  // Map from feature id to RoadJointIds.
+-  ankerl::unordered_dense::map<uint32_t, RoadJointIds> m_roads;
++  struct Road
++  {
++    uint32_t m_featureId;
++    // Range in |m_points| and |m_jointIds|.
++    uint32_t m_begin;
++    uint32_t m_size;
++  };
++
++  RoadJointIds GetJointIds(Road const & road) const
++  {
++    return {m_points.data() + road.m_begin, m_jointIds.data() + road.m_begin, road.m_size};
++  }
++
++  Road const * Find(uint32_t featureId) const
++  {
++    auto const bucket = featureId >> kBucketBits;
++    if (bucket + 1 >= m_buckets.size())
++      return nullptr;
++
++    auto const end = m_roads.begin() + m_buckets[bucket + 1];
++    auto const it = std::lower_bound(m_roads.begin() + m_buckets[bucket], end, featureId,
++                                     [](Road const & road, uint32_t id) { return road.m_featureId < id; });
++    return it != end && it->m_featureId == featureId ? &*it : nullptr;
++  }
++
++  // Sorted by feature id.
++  std::vector<Road> m_roads;
++  // Joint ids of all roads, see RoadJointIds.
++  std::vector<RoadJointIds::PointId> m_points;
++  std::vector<Joint::Id> m_jointIds;
++
++  // Index of the first road for every 2^kBucketBits feature ids, to find roads fast.
++  static uint32_t constexpr kBucketBits = 5;
++  std::vector<uint32_t> m_buckets;
+ };
+ }  // namespace routing
+diff --git a/libs/routing_common/bicycle_model.cpp b/libs/routing_common/bicycle_model.cpp
+index d60b1d5..9ef84a9 100644
+--- a/libs/routing_common/bicycle_model.cpp
++++ b/libs/routing_common/bicycle_model.cpp
+@@ -210,11 +210,9 @@ BicycleModel::BicycleModel(VehicleModel::LimitsInitList const & limits, HighwayB
+   auto const yesSpeed = kDefaultSpeeds.at(HighwayType::HighwayCycleway).m_inCity * 0.9;
+   AddAdditionalRoadTypes(cl, {{std::move(hwtagYesBicycle), InOutCitySpeedKMpH(yesSpeed)}});
+ 
+-  // Update max speed with possible ferry transfer and bicycle speed downhill.
+-  // See EdgeEstimator::CalcHeuristic, GetBicycleClimbPenalty.
+-  SpeedKMpH constexpr kMaxBicycleSpeedKMpH(100.0);
+-  CHECK_LESS(m_maxModelSpeed, kMaxBicycleSpeedKMpH, ());
+-  m_maxModelSpeed = kMaxBicycleSpeedKMpH;
++  // See PedestrianModel. The exact value would be 100 km/h, for ferries and descents.
++  double constexpr kHeuristicSpeedKMpH = 25.0;
++  m_maxModelSpeed = SpeedKMpH(kHeuristicSpeedKMpH /* weight */, 100.0 /* eta */);
+ }
+ 
+ bool BicycleModel::IsBicycleBidir(feature::TypesHolder const & types) const
+diff --git a/libs/routing_common/pedestrian_model.cpp b/libs/routing_common/pedestrian_model.cpp
+index b2308f8..a9dbb6a 100644
+--- a/libs/routing_common/pedestrian_model.cpp
++++ b/libs/routing_common/pedestrian_model.cpp
+@@ -167,10 +167,12 @@ PedestrianModel::PedestrianModel(VehicleModel::LimitsInitList const & limits, Hi
+ 
+   AddAdditionalRoadTypes(cl, {{std::move(hwtagYesFoot), kDefaultSpeeds.at(HighwayType::HighwayLivingStreet)}});
+ 
+-  // Update max pedestrian speed with possible ferry transfer. See EdgeEstimator::CalcHeuristic.
+-  SpeedKMpH constexpr kMaxPedestrianSpeedKMpH(60.0);
+-  CHECK_LESS(m_maxModelSpeed, kMaxPedestrianSpeedKMpH, ());
+-  m_maxModelSpeed = kMaxPedestrianSpeedKMpH;
++  // Used for EdgeEstimator::CalcHeuristic, which steers a search towards its destination. The exact value would be the
++  // speed of the fastest ferry, 60 km/h. That's so far from walking that a search visits most of the map: too much time
++  // and memory for a watch. This is 80% of the best walking speed. Routes get up to a few percent worse, but a search
++  // only visits what's roughly on the way.
++  double constexpr kHeuristicSpeedKMpH = 4.5;
++  m_maxModelSpeed = SpeedKMpH(kHeuristicSpeedKMpH /* weight */, 60.0 /* eta */);
+ }
+ 
+ SpeedKMpH PedestrianModel::GetSpeed(FeatureTypes const & types, SpeedParams const & speedParams) const
+diff --git a/libs/search/geocoder.cpp b/libs/search/geocoder.cpp
+index 76ca8d5..22fa1fb 100644
+--- a/libs/search/geocoder.cpp
++++ b/libs/search/geocoder.cpp
+@@ -903,7 +903,9 @@ void Geocoder::MatchCategories(BaseContext & ctx, bool aroundPivot)
+ 
+   auto features = ctx.m_features[0];
+ 
+-  if (aroundPivot)
++  // Finding all features within kMaxViewportRadiusM takes most of the time, and isn't needed when only the distance
++  // counts: the pre-ranker picks the closest ones.
++  if (aroundPivot && !m_params.m_nearestOnly)
+   {
+     auto const pivotFeatures = RetrieveGeometryFeatures(*m_context, m_params.m_pivot, RectId::Pivot);
+     ViewportFilter filter(pivotFeatures, m_preRanker.Limit() /* threshold */);
+@@ -1190,7 +1192,8 @@ void Geocoder::GreedilyMatchStreets(BaseContext & ctx, CentersFilter const & cen
+ 
+   ProcessStreets(ctx, centers, ctx.m_streets);
+ 
+-  GreedilyMatchStreetsWithSuburbs(ctx, centers);
++  if (!m_params.m_skipSuburbs)
++    GreedilyMatchStreetsWithSuburbs(ctx, centers);
+ }
+ 
+ void Geocoder::ProcessStreets(BaseContext & ctx, CentersFilter const & centers, CBV const & streets)
+diff --git a/libs/search/geocoder.hpp b/libs/search/geocoder.hpp
+index cda4497..30b0bc8 100644
+--- a/libs/search/geocoder.hpp
++++ b/libs/search/geocoder.hpp
+@@ -73,6 +73,10 @@ public:
+   {
+     Mode m_mode = Mode::Everywhere;
+     m2::RectD m_pivot;
++    // See SearchParams::m_nearestOnly.
++    bool m_nearestOnly = false;
++    // Don't look for combinations of a suburb with a street or place in it.
++    bool m_skipSuburbs = false;
+     std::optional<m2::PointD> m_position;
+     Locales m_categoryLocales;
+     std::vector<uint32_t> m_preferredTypes;
+diff --git a/libs/search/pre_ranker.cpp b/libs/search/pre_ranker.cpp
+index 87832da..6a48ccf 100644
+--- a/libs/search/pre_ranker.cpp
++++ b/libs/search/pre_ranker.cpp
+@@ -233,7 +233,7 @@ void PreRanker::Filter()
+     std::nth_element(iBeg, iMiddle, iEnd, CompareIndices(&PreRankerResult::LessByExactMatch, m_results));
+     filtered.insert(iBeg, iMiddle);
+   }
+-  else
++  else if (!m_params.m_nearestOnly)
+   {
+     double constexpr kPedestrianRadiusMeters = 2500.0;
+     PreRankerResult::CategoriesComparator comparator;
+diff --git a/libs/search/pre_ranker.hpp b/libs/search/pre_ranker.hpp
+index 2038a9c..218c335 100644
+--- a/libs/search/pre_ranker.hpp
++++ b/libs/search/pre_ranker.hpp
+@@ -53,6 +53,8 @@ public:
+     // Increased to 1K, no problem to read 1-2K Features per search now, but the quality is much better.
+     /// @see BA_SanMartin test.
+     size_t m_everywhereBatchSize = 1000;
++    // Filter by distance only.
++    bool m_nearestOnly = false;
+ 
+     // The maximum total number of results to be emitted in all batches.
+     size_t m_limit = 0;
+diff --git a/libs/search/processor.cpp b/libs/search/processor.cpp
+index 25587d8..55b6164 100644
+--- a/libs/search/processor.cpp
++++ b/libs/search/processor.cpp
+@@ -866,6 +866,8 @@ void Processor::InitGeocoder(Geocoder::Params & geocoderParams, SearchParams con
+   geocoderParams.m_mode = searchParams.m_mode;
+   geocoderParams.m_pivot = GetPivotRect(viewportSearch);
+   geocoderParams.m_position = m_position;
++  geocoderParams.m_nearestOnly = searchParams.m_nearestOnly > 0;
++  geocoderParams.m_skipSuburbs = searchParams.m_maxCandidates > 0;
+   geocoderParams.m_categoryLocales = GetCategoryLocales();
+   geocoderParams.m_preferredTypes = m_preferredTypes;
+   geocoderParams.m_tracer = searchParams.m_tracer;
+@@ -889,6 +891,13 @@ void Processor::InitPreRanker(Geocoder::Params const & geocoderParams, SearchPar
+   params.m_position = m_position;
+   params.m_scale = geocoderParams.m_scale;
+   params.m_limit = max(SearchParams::kPreResultsCount, searchParams.m_maxNumResults);
++  if (searchParams.m_maxCandidates > 0)
++    params.m_everywhereBatchSize = searchParams.m_maxCandidates;
++  if (searchParams.m_nearestOnly > 0)
++  {
++    params.m_everywhereBatchSize = searchParams.m_nearestOnly;
++    params.m_nearestOnly = true;
++  }
+   params.m_viewportSearch = viewportSearch;
+   params.m_categorialRequest = geocoderParams.IsCategorialRequest();
+   params.m_numQueryTokens = geocoderParams.GetNumTokens();
+diff --git a/libs/search/region_address_getter.cpp b/libs/search/region_address_getter.cpp
+index 4d8c91e..4b10d4c 100644
+--- a/libs/search/region_address_getter.cpp
++++ b/libs/search/region_address_getter.cpp
+@@ -8,9 +8,17 @@ RegionAddressGetter::RegionAddressGetter(DataSource const & dataSource, storage:
+   : m_reverseGeocoder(dataSource)
+   , m_cityFinder(dataSource)
+   , m_infoGetter(infoGetter)
++{}
++
++RegionInfoGetter const & RegionAddressGetter::NameGetter() const
+ {
+-  m_nameGetter.LoadCountriesTree();
+-  m_nameGetter.SetLocale(localisation::GetMapLanguageCode());
++  if (!m_nameGetter)
++  {
++    m_nameGetter = std::make_unique<RegionInfoGetter>();
++    m_nameGetter->LoadCountriesTree();
++    m_nameGetter->SetLocale(localisation::GetMapLanguageCode());
++  }
++  return *m_nameGetter;
+ }
+ 
+ ReverseGeocoder::RegionAddress RegionAddressGetter::GetNearbyRegionAddress(m2::PointD const & center)
+@@ -20,12 +28,12 @@ ReverseGeocoder::RegionAddress RegionAddressGetter::GetNearbyRegionAddress(m2::P
+ 
+ std::string RegionAddressGetter::GetLocalizedRegionAddress(ReverseGeocoder::RegionAddress const & addr) const
+ {
+-  return m_reverseGeocoder.GetLocalizedRegionAddress(addr, m_nameGetter);
++  return m_reverseGeocoder.GetLocalizedRegionAddress(addr, NameGetter());
+ }
+ 
+ std::string RegionAddressGetter::GetLocalizedRegionAddress(m2::PointD const & center)
+ {
+   auto const addr = ReverseGeocoder::GetNearbyRegionAddress(center, m_infoGetter, m_cityFinder);
+-  return m_reverseGeocoder.GetLocalizedRegionAddress(addr, m_nameGetter);
++  return m_reverseGeocoder.GetLocalizedRegionAddress(addr, NameGetter());
+ }
+ }  // namespace search
+diff --git a/libs/search/region_address_getter.hpp b/libs/search/region_address_getter.hpp
+index 42defd2..7d400c3 100644
+--- a/libs/search/region_address_getter.hpp
++++ b/libs/search/region_address_getter.hpp
+@@ -6,6 +6,8 @@
+ 
+ #include "geometry/point2d.hpp"
+ 
++#include <memory>
++
+ namespace storage
+ {
+ class CountryInfoGetter;
+@@ -24,8 +26,11 @@ public:
+   std::string GetLocalizedRegionAddress(m2::PointD const & center);
+ 
+ private:
++  /// Loads the countries tree on first use: it takes a while, and many sessions never need it.
++  RegionInfoGetter const & NameGetter() const;
++
+   ReverseGeocoder m_reverseGeocoder;
+-  RegionInfoGetter m_nameGetter;
++  mutable std::unique_ptr<RegionInfoGetter> m_nameGetter;
+   CityFinder m_cityFinder;
+ 
+   storage::CountryInfoGetter const & m_infoGetter;
+diff --git a/libs/search/search_params.hpp b/libs/search/search_params.hpp
+index c4742da..4b07a0c 100644
+--- a/libs/search/search_params.hpp
++++ b/libs/search/search_params.hpp
+@@ -69,6 +69,12 @@ struct SearchParams
+ 
+   size_t m_batchSize = kDefaultBatchSizeEverywhere;
+   size_t m_maxNumResults = kDefaultNumResultsEverywhere;
++  /// For categories: ranks only this many closest places of each map, which is faster, and doesn't prefer popular ones
++  /// far away. 0 to rank by everything.
++  size_t m_nearestOnly = 0;
++  /// How many of the closest, the most popular and the best matching places each are ranked in detail. 0 for the
++  /// default, which takes seconds on slow devices.
++  size_t m_maxCandidates = 0;
+ 
+   // Minimal distance between search results (by x,y axes in mercator), needed for filtering of viewport search results.
+   m2::PointD m_minDistanceOnMapBetweenResults{0, 0};
+diff --git a/libs/shaders/gl_program_pool.cpp b/libs/shaders/gl_program_pool.cpp
+index b9e4c2b..41118e4 100644
+--- a/libs/shaders/gl_program_pool.cpp
++++ b/libs/shaders/gl_program_pool.cpp
+@@ -23,6 +23,10 @@ GLProgramPool::GLProgramPool(dp::ApiVersion apiVersion) : m_apiVersion(apiVersio
+     m_baseDefines = std::string(GLES3_SHADER_VERSION);
+ #endif
+   }
++  else if (m_apiVersion == dp::ApiVersion::OpenGLES2)
++  {
++    m_baseDefines = std::string(GLES2_SHADER_VERSION);
++  }
+ }
+ 
+ GLProgramPool::~GLProgramPool()
+diff --git a/libs/shaders/gl_shaders_preprocessor.py b/libs/shaders/gl_shaders_preprocessor.py
+index b30c197..a66af27 100755
+--- a/libs/shaders/gl_shaders_preprocessor.py
++++ b/libs/shaders/gl_shaders_preprocessor.py
+@@ -1,6 +1,7 @@
+ #!/usr/bin/env python3
+ 
+ import filecmp
++import io
+ import os
+ import re
+ import sys
+@@ -127,7 +128,8 @@ def write_definition_file(defines_file, generation_dir):
+         output_file.write("namespace gpu\n")
+         output_file.write("{\n")
+         output_file.write("extern char const * GL3_SHADER_VERSION;\n")
+-        output_file.write("extern char const * GLES3_SHADER_VERSION;\n\n")
++        output_file.write("extern char const * GLES3_SHADER_VERSION;\n")
++        output_file.write("extern char const * GLES2_SHADER_VERSION;\n\n")
+         output_file.write("extern GLProgramInfo const & GetProgramInfo(dp::ApiVersion apiVersion, Program program);\n")
+         output_file.write("}  // namespace gpu\n")
+ 
+@@ -259,10 +261,33 @@ def write_shader_body(output_file, shader_file, shader_dir, shaders_library, bin
+     output_file.write("\";\n\n")
+ 
+ 
++def convert_to_gles2(source, is_vertex_shader):
++    """Rewrites GLSL ES 3.00 to GLSL ES 1.00. Shaders don't use other ES3 features, except SMAA (unsupported on ES2)."""
++    if is_vertex_shader:
++        source = re.sub(r"(?m)^(\s*)in\s", r"\1attribute ", source)
++        source = re.sub(r"(?m)^(\s*)out\s", r"\1varying ", source)
++    else:
++        source = re.sub(r"(?m)^\s*out\s.*\bv_FragColor\s*;.*\n", "", source)
++        source = re.sub(r"(?m)^(\s*)in\s", r"\1varying ", source)
++        source = re.sub(r"\bv_FragColor\b", "gl_FragColor", source)
++    source = re.sub(r"\btexture\s*\(", "texture2D(", source)
++    # highp is optional in ES2 fragment shaders. Vertex shaders must match, they share uniforms.
++    return source.replace("#define HIGH_P highp", "#define HIGH_P MAXPREC")
++
++
+ def write_shader(output_file, shader_file, shader_dir, shaders_library, binding_info):
+-    output_file.write("char const %s[] = \" \\\n" % format_shader_source_name(shader_file))
+-    write_shader_gles_header(output_file)
+-    write_shader_body(output_file, shader_file, shader_dir, shaders_library, binding_info)
++    body = io.StringIO()
++    write_shader_gles_header(body)
++    write_shader_body(body, shader_file, shader_dir, shaders_library, binding_info)
++
++    name = format_shader_source_name(shader_file)
++    output_file.write("#if defined(OMIM_GLES2)\n")
++    output_file.write("char const %s[] = \" \\\n" % name)
++    output_file.write(convert_to_gles2(body.getvalue(), shader_file.endswith(VERTEX_SHADER_EXT)))
++    output_file.write("#else\n")
++    output_file.write("char const %s[] = \" \\\n" % name)
++    output_file.write(body.getvalue())
++    output_file.write("#endif\n\n")
+ 
+ 
+ def write_gpu_programs_map(file, programs_def, binding_info):
+@@ -318,7 +343,8 @@ def write_implementation_file(programs_def, shader_index, shader_dir, impl_file,
+         file.write("#else\n")
+         file.write("  char const * GL3_SHADER_VERSION = \"#version 410 core \\n\";\n")
+         file.write("#endif\n")
+-        file.write("char const * GLES3_SHADER_VERSION = \"#version 300 es \\n\";\n\n")
++        file.write("char const * GLES3_SHADER_VERSION = \"#version 300 es \\n\";\n")
++        file.write("char const * GLES2_SHADER_VERSION = \"#version 100 \\n\";\n\n")
+ 
+         for shader in shader_index.keys():
+             binding_info[shader] = []
+@@ -326,7 +352,11 @@ def write_implementation_file(programs_def, shader_index, shader_dir, impl_file,
+ 
+         file.write("GLProgramInfo const & GetProgramInfo(dp::ApiVersion apiVersion, Program program)\n")
+         file.write("{\n")
++        file.write("#if defined(OMIM_GLES2)\n")
++        file.write("  CHECK_EQUAL(apiVersion, dp::ApiVersion::OpenGLES2, ());\n")
++        file.write("#else\n")
+         file.write("  CHECK_EQUAL(apiVersion, dp::ApiVersion::OpenGLES3, ());\n")
++        file.write("#endif\n")
+         file.write("  static std::array<GLProgramInfo, static_cast<size_t>(Program::ProgramsCount)> gpuIndex = {{\n")
+         write_gpu_programs_map(file, programs_def, binding_info)
+         file.write("  }};\n")
+diff --git a/libs/shaders/program_manager.cpp b/libs/shaders/program_manager.cpp
+index 850f6e7..6331bc9 100644
+--- a/libs/shaders/program_manager.cpp
++++ b/libs/shaders/program_manager.cpp
+@@ -20,7 +20,7 @@ void ProgramManager::Init(ref_ptr<dp::GraphicsContext> context)
+ {
+   CHECK_THREAD_CHECKER(m_threadChecker, ());
+   auto const apiVersion = context->GetApiVersion();
+-  if (apiVersion == dp::ApiVersion::OpenGLES3)
++  if (apiVersion == dp::ApiVersion::OpenGLES2 || apiVersion == dp::ApiVersion::OpenGLES3)
+   {
+     InitForOpenGL(context);
+   }
+diff --git a/libs/storage/country_tree.cpp b/libs/storage/country_tree.cpp
+index 716993c..771eae5 100644
+--- a/libs/storage/country_tree.cpp
++++ b/libs/storage/country_tree.cpp
+@@ -387,6 +387,25 @@ unique_ptr<Reader> GetReaderImpl(Platform & pl, string const & file, string cons
+ }
+ }  // namespace
+ 
++namespace
++{
++/// Finds the data version without parsing the whole file. Returns -1 if it isn't near the start, where it's written.
++int64_t PeekVersion(string const & json)
++{
++  string_view constexpr kKey = "\"v\":";
++  auto const start = string_view(json).substr(0, 200);
++  auto pos = start.find(kKey);
++  if (pos == string_view::npos)
++    return -1;
++  pos = start.find_first_not_of(' ', pos + kKey.size());
++  if (pos == string_view::npos)
++    return -1;
++  int64_t version = -1;
++  auto const digits = start.substr(pos, start.find_first_not_of("0123456789", pos) - pos);
++  return strings::to_int64(string(digits), version) ? version : -1;
++}
++}  // namespace
++
+ int64_t LoadCountriesFromFile(string const & path, CountryTree & countries, CountriesInfo & countriesInfo)
+ {
+   string json;
+@@ -400,6 +419,23 @@ int64_t LoadCountriesFromFile(string const & path, CountryTree & countries, Coun
+ 
+   auto & pl = GetPlatform();
+   auto reader = GetReaderImpl(pl, path, "fr");
++
++  // The common case after an update: no need to parse the bundled file just to replace it.
++  if (auto const updatedReader = GetReaderImpl(pl, path, "w"); reader && updatedReader)
++  {
++    string bundled;
++    reader->ReadAsString(bundled);
++    updatedReader->ReadAsString(json);
++    int64_t const bundledVersion = PeekVersion(bundled);
++    if (bundledVersion > 0 && PeekVersion(json) >= bundledVersion)
++    {
++      version = LoadCountriesFromBuffer(json, countries, countriesInfo, newMapSeries);
++      if (version >= bundledVersion && newMapSeries == MAP_SERIES)
++        return version;
++      version = -1;
++    }
++  }
++
+   if (reader)
+   {
+     LOG(LDEBUG, ("COUNTRIES: loading bundled", COUNTRIES_FILE));
