@@ -4,6 +4,8 @@ Offline maps and navigation for [AsteroidOS](https://asteroidos.org/), built on
 [CoMaps](https://www.comaps.app). The map, search, routing and downloads are
 CoMaps' own code. The interface is new, made in Qt Quick for round screens.
 
+<img src="docs/screenshots/1-map.jpg" width="200" alt="The map"> <img src="docs/screenshots/2-route.jpg" width="200" alt="A walking route"> <img src="docs/screenshots/3-guidance.jpg" width="200" alt="Guidance on a trail">
+
 - Download maps on the watch over Wi-Fi. A world overview is included.
 - Search places and categories without internet.
 - Routes on foot, by bike and by car, with turn-by-turn guidance and vibration.
@@ -19,9 +21,15 @@ and map editing.
 Only tested on the TicWatch E (mooneye). If you try it on another watch, please
 open an issue and say how it went, even if everything worked.
 
-The watch needs OpenGL ES 2.0 and Wi-Fi for downloading maps. Your position
-comes from the `qtpositioning-geoclue` package. Not every AsteroidOS build has
-it yet. Without it, the map works but can't show where you are.
+The watch needs OpenGL ES 2.0 and Wi-Fi for downloading maps.
+
+To show your position, the watch needs a GPS provider for geoclue and Qt's
+geoclue plugin, `qtpositioning-geoclue`. Many watches have the provider, but
+the AsteroidOS nightlies don't include the plugin yet (as of 12/2026). Until
+they do, Maps and other Qt apps can't get a position, but everything else
+works. Maps installs the plugin automatically once it's in the nightlies. On
+mooneye, the provider also needs [meta-smartwatch PR
+#382](https://github.com/AsteroidOS/meta-smartwatch/pull/382).
 
 ## Install
 
