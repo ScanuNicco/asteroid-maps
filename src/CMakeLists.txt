@@ -26,10 +26,10 @@ set(APP_SOURCES
 )
 
 if(HOST_BUILD)
-	qt_add_executable(asteroid-maps ${APP_SOURCES})
+	qt_add_executable(asteroid-nav ${APP_SOURCES})
 else()
-	add_library(asteroid-maps SHARED ${APP_SOURCES})
-	set_target_properties(asteroid-maps PROPERTIES PREFIX "")
+	add_library(asteroid-nav SHARED ${APP_SOURCES})
+	set_target_properties(asteroid-nav PROPERTIES PREFIX "")
 endif()
 
 file(GLOB QML_FILES RELATIVE "${CMAKE_CURRENT_SOURCE_DIR}" CONFIGURE_DEPENDS qml/*.qml)
@@ -42,7 +42,7 @@ foreach(file ${QML_FILES} ${ICON_FILES})
 	set_source_files_properties("${file}" PROPERTIES QT_RESOURCE_ALIAS "${name}")
 endforeach()
 
-qt_add_qml_module(asteroid-maps
+qt_add_qml_module(asteroid-nav
 	URI Maps
 	VERSION 1.0
 	RESOURCE_PREFIX "/"
@@ -51,22 +51,24 @@ qt_add_qml_module(asteroid-maps
 	RESOURCES ${ICON_FILES}
 )
 
-set_target_properties(asteroid-maps PROPERTIES UNITY_BUILD OFF)
-target_include_directories(asteroid-maps PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
-target_compile_options(asteroid-maps PRIVATE -Wall -Wextra -Wno-unused-parameter)
+set_target_properties(asteroid-nav PROPERTIES UNITY_BUILD OFF)
+target_include_directories(asteroid-nav PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
+target_compile_options(asteroid-nav PRIVATE -Wall -Wextra -Wno-unused-parameter)
 
 if(HOST_BUILD)
-	target_compile_definitions(asteroid-maps PRIVATE
+	target_compile_definitions(asteroid-nav PRIVATE
 		HOST_BUILD
 		MAPS_DATA_DIR="${OMIM_ROOT}/data"
 		HOST_IMPORTS_DIR="${CMAKE_SOURCE_DIR}/build/imports"
 	)
 else()
-	target_compile_definitions(asteroid-maps PRIVATE MAPS_DATA_DIR="${CMAKE_INSTALL_FULL_DATADIR}/asteroid-maps")
-	target_link_libraries(asteroid-maps PRIVATE Asteroid::AsteroidApp6)
+	target_compile_definitions(asteroid-nav PRIVATE MAPS_DATA_DIR="${CMAKE_INSTALL_FULL_DATADIR}/asteroid-nav")
+	target_link_libraries(asteroid-nav PRIVATE Asteroid::AsteroidApp6)
+	# The launcher loads the library, so a missing symbol would only show up on the watch. This makes it a link error.
+	target_link_options(asteroid-nav PRIVATE LINKER:--no-undefined)
 endif()
 
-target_link_libraries(asteroid-maps
+target_link_libraries(asteroid-nav
 	PRIVATE
 		map
 		drape_frontend
@@ -83,7 +85,10 @@ target_link_libraries(asteroid-maps
 		Qt6::Sensors
 )
 
-install(TARGETS asteroid-maps DESTINATION ${CMAKE_INSTALL_LIBDIR})
+# The launcher runs the library, so it has to be executable. CMake leaves +x out of
+# shared libraries when it runs on Debian or Ubuntu, as the SDK build does.
+install(TARGETS asteroid-nav DESTINATION ${CMAKE_INSTALL_LIBDIR}
+	PERMISSIONS OWNER_READ OWNER_WRITE OWNER_EXECUTE GROUP_READ GROUP_EXECUTE WORLD_READ WORLD_EXECUTE)
 if(NOT HOST_BUILD)
-	install(FILES ../asteroid-maps.tmpfiles.conf DESTINATION /usr/lib/tmpfiles.d RENAME asteroid-maps.conf)
+	install(FILES ../asteroid-nav.tmpfiles.conf DESTINATION /usr/lib/tmpfiles.d RENAME asteroid-nav.conf)
 endif()

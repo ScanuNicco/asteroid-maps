@@ -1,11 +1,11 @@
 import sys,subprocess,collections,re,os
-D={'asteroid-maps.so':'build/dbg/usr/lib/.debug/asteroid-maps.so','libc.so.6':'build/dbgsys/usr/lib/.debug/libc.so.6','libfreetype.so.6':'build/dbgsys/usr/lib/.debug/libfreetype.so.6.20.6','libharfbuzz.so.0':'build/dbgsys/usr/lib/.debug/libharfbuzz.so.0.61232.0'}
+D={'asteroid-nav.so':'build/dbg/usr/lib/.debug/asteroid-nav.so','libc.so.6':'build/dbgsys/usr/lib/.debug/libc.so.6','libfreetype.so.6':'build/dbgsys/usr/lib/.debug/libfreetype.so.6.20.6','libharfbuzz.so.0':'build/dbgsys/usr/lib/.debug/libharfbuzz.so.0.61232.0'}
 L=open(sys.argv[1]).read().split('\n'); base=int(L[0].split()[1],16); S=[l.split(' ') for l in L[1:] if l]
 def parse(f,first):
     if '!' in f:
         l,r=f.rsplit('!',1); s,o=r.rsplit('+',1); return os.path.basename(l),int(o,16)-(0 if first else 2),s
     a=int(f,16)
-    if base<=a<base+0x2000000: return 'asteroid-maps.so',(a&~1)-base-(0 if first else 2),None
+    if base<=a<base+0x2000000: return 'asteroid-nav.so',(a&~1)-base-(0 if first else 2),None
     return 'hybris/mali',a,None
 need=collections.defaultdict(set); P=[]
 for s in S:
@@ -25,7 +25,7 @@ for l,off in need.items():
 def names(f):
     l,o,s=f
     r=N.get((l,o))
-    if r and r[0]!='??': return r if l=='asteroid-maps.so' else [l+'!'+r[-1]]
+    if r and r[0]!='??': return r if l=='asteroid-nav.so' else [l+'!'+r[-1]]
     return [l+'!'+(s or '?')]
 outer=collections.Counter(); cum=collections.Counter(); th=collections.Counter()
 sel=sys.argv[4] if len(sys.argv)>4 else None; n=0

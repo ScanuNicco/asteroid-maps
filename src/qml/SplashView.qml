@@ -32,7 +32,7 @@ Rectangle {
 
     Label {
         anchors { horizontalCenter: parent.horizontalCenter; top: parent.verticalCenter; topMargin: Dims.l(13) }
-        text: "Maps"
+        text: "Navigator"
         font.pixelSize: Dims.l(7)
     }
 

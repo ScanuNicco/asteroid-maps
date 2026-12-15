@@ -1,4 +1,4 @@
-# Developing asteroid-maps
+# Developing Asteroid Navigator
 
 ## How it fits together
 
@@ -52,11 +52,11 @@ Needs a CoMaps tree next to this one, with the patch:
 
 Everything runs in a container, see `tools/host/Containerfile`.
 
-    podman build -t asteroid-maps-host tools/host
+    podman build -t asteroid-nav-host tools/host
     tools/host/make-imports.sh
     tools/host/run.sh tools/prepare-data.sh       # styles, strings, world map
     tools/host/run.sh cmake -S . -B build/host -G Ninja -DHOST_BUILD=ON
-    tools/host/run.sh ninja -C build/host asteroid-maps skin_generator_tool
+    tools/host/run.sh ninja -C build/host asteroid-nav skin_generator_tool
     tools/host/run.sh tools/prepare-symbols.sh    # map icons
     GPS=47.141,9.5209 tools/host/shot.sh build/shots/test "wait 10; shot a"
 
@@ -84,7 +84,7 @@ launcher it has the whole screen.
 
 ## Testing without GPS
 
-Put `latitude,longitude,speed` (in m/s) in `~/.config/asteroid-maps/simulate`
+Put `latitude,longitude,speed` (in m/s) in `~/.config/asteroid-nav/simulate`
 on the watch, or in `$MAPS_SIMULATE` on a PC. The position stays there until
 you start a route, and then follows it.
 
@@ -96,4 +96,4 @@ plans a route after the start, and both are logged with their times.
 `tools/profile.sh` shows where CPU time goes.
 
 AsteroidOS turns off the second CPU core of some watches. The app turns it on
-while it's on the screen, which `asteroid-maps.tmpfiles.conf` allows.
+while it's on the screen, which `asteroid-nav.tmpfiles.conf` allows.

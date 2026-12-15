@@ -10,7 +10,7 @@ class SimulatedPosition : public QGeoPositionInfoSource
   Q_OBJECT
 
 public:
-  /// Reads "latitude,longitude[,speed in m/s]" from $MAPS_SIMULATE, or else from ~/.config/asteroid-maps/simulate.
+  /// Reads "latitude,longitude[,speed in m/s]" from $MAPS_SIMULATE, or else from ~/.config/asteroid-nav/simulate.
   /// @return nullptr when neither is set, which is the normal case.
   static SimulatedPosition * createIfRequested(QObject * parent);
 

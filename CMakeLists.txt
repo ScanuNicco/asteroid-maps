@@ -1,8 +1,8 @@
 cmake_minimum_required(VERSION 3.22.1)
 
 project(
-	asteroid-maps
-	VERSION 0.1.0
+	asteroid-nav
+	VERSION 0.1.1
 	DESCRIPTION "Offline maps and navigation for AsteroidOS, based on CoMaps"
 	LANGUAGES C CXX
 )
@@ -66,7 +66,6 @@ endif()
 
 find_package(Threads REQUIRED)
 find_package(Qt6 6.4 REQUIRED COMPONENTS Core DBus Gui Network OpenGL Qml Quick Positioning Sensors)
-find_package(ICU COMPONENTS uc i18n data REQUIRED)
 find_package(Freetype REQUIRED)
 find_package(harfbuzz REQUIRED)
 find_package(ZLIB REQUIRED)
@@ -79,6 +78,12 @@ include_directories(SYSTEM ${Boost_INCLUDE_DIRS})
 
 # Only what the app links against is built.
 add_subdirectory("${OMIM_ROOT}/3party" 3party EXCLUDE_FROM_ALL)
+# CoMaps' own small ICU, built in like on Android and iOS. The system's ICU renames its library and symbols with every
+# version, so linking it would tie the app to the one ICU version of the image it was built for.
+add_subdirectory("${OMIM_ROOT}/3party/icu" 3party/icu EXCLUDE_FROM_ALL)
+# Its built-in data (stubdata.cpp) is in icui18n, but icuuc is what needs it. Saying so lets CMake repeat the two in
+# the link as often as needed.
+target_link_libraries(icuuc INTERFACE icui18n)
 include_directories("${PROJECT_BINARY_DIR}/3party/gflags/include")
 add_subdirectory("${OMIM_ROOT}/libs" libs EXCLUDE_FROM_ALL)
 
@@ -102,10 +107,10 @@ add_subdirectory(src)
 
 if(NOT HOST_BUILD)
 	include(data.cmake)
-	configure_file(asteroid-maps.in asteroid-maps @ONLY)
-	install(PROGRAMS ${CMAKE_CURRENT_BINARY_DIR}/asteroid-maps DESTINATION ${CMAKE_INSTALL_BINDIR})
+	configure_file(asteroid-nav.in asteroid-nav @ONLY)
+	install(PROGRAMS ${CMAKE_CURRENT_BINARY_DIR}/asteroid-nav DESTINATION ${CMAKE_INSTALL_BINDIR})
 	build_translations(i18n)
-	generate_desktop(${CMAKE_SOURCE_DIR} asteroid-maps)
+	generate_desktop(${CMAKE_SOURCE_DIR} asteroid-nav)
 	if(MAKE_IPK)
 		include(cmake/ipk.cmake)
 	endif()

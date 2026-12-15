@@ -11,7 +11,7 @@ export ANDROID_ADB_SERVER_PORT=${ANDROID_ADB_SERVER_PORT:-5037}
 ADB="adb${WATCH:+ -s $WATCH}"  # WATCH=serial picks one of several devices
 cd "$(dirname "$0")/.."
 sh() { $ADB shell "$@"; }
-pid() { sh "ps -o pid,args | grep '[a]steroid-maps.so' | awk '{print \$1}'" | tr -d '\r' | head -1; }
+pid() { sh "ps -o pid,args | grep '[a]steroid-nav.so' | awk '{print \$1}'" | tr -d '\r' | head -1; }
 
 case $1 in
 install)
@@ -21,9 +21,9 @@ install)
 		$ADB push "$f" /home/ceres/ipk/ >/dev/null
 	done
 	sh 'cd /home/ceres/ipk && opkg install --force-reinstall *.ipk; rm -rf /home/ceres/ipk' ;;
-push-so) $ADB push "$2" /usr/lib/asteroid-maps.so ;;
+push-so) $ADB push "$2" /usr/lib/asteroid-nav.so ;;
 awake)
-	sh 'systemctl stop maps-awake 2>/dev/null; true'
+	sh 'systemctl stop nav-awake 2>/dev/null; true'
 	[ "$2" = off ] || sh 'cat > /tmp/awake.sh <<X
 while true; do
 for m in req_display_state_on req_display_blanking_pause; do
@@ -32,14 +32,14 @@ done
 sleep 4
 done
 X
-systemd-run --unit=maps-awake sh /tmp/awake.sh 2>/dev/null' ;;
+systemd-run --unit=nav-awake sh /tmp/awake.sh 2>/dev/null' ;;
 start)
 	# A unit of its own: logind kills what a su session leaves behind.
-	sh 'systemctl reset-failed maps-app 2>/dev/null; systemd-run --unit=maps-app --uid=1000 --gid=1000 --setenv=HOME=/home/ceres \
+	sh 'systemctl reset-failed nav-app 2>/dev/null; systemd-run --unit=nav-app --uid=1000 --gid=1000 --setenv=HOME=/home/ceres \
 		--setenv=XDG_RUNTIME_DIR=/run/user/1000 --setenv=DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/1000/bus \
-		invoker --type=asteroid-qt6 /usr/lib/asteroid-maps.so' ;;
-stop) sh 'systemctl stop maps-app' ;;
-log) sh "journalctl --no-pager -o cat -u maps-app -n ${2:-100}" ;;
+		invoker --type=asteroid-qt6 /usr/lib/asteroid-nav.so' ;;
+stop) sh 'systemctl stop nav-app' ;;
+log) sh "journalctl --no-pager -o cat -u nav-app -n ${2:-100}" ;;
 mem) p=$(pid); sh "grep -E 'VmRSS|VmHWM|Threads' /proc/$p/status; free -m; top -b -n 1 -p $p 2>/dev/null | tail -1" ;;
 shot)
 	sh 'rm -f /tmp/shot.jpg; dbus-send --system --print-reply --type=method_call --dest=org.nemomobile.lipstick /org/nemomobile/lipstick/screenshot org.nemomobile.lipstick.saveScreenshot string:/tmp/shot.jpg >/dev/null 2>&1; for i in 1 2 3 4 5 6 7 8 9 10; do [ -s /tmp/shot.jpg ] && break; sleep 0.3; done; sleep 0.2'

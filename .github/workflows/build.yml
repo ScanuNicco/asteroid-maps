@@ -1,4 +1,4 @@
-# Builds asteroid-maps_*.ipk and Qt's geoclue plugin with the AsteroidOS SDK.
+# Builds asteroid-nav_*.ipk and Qt's geoclue plugin with the AsteroidOS SDK.
 # Every run keeps the packages as an artifact. A pushed tag that starts with v
 # also publishes them as a GitHub release.
 name: Build ipk
@@ -31,23 +31,23 @@ jobs:
 
       - uses: actions/checkout@v4
         with:
-          path: asteroid-maps
+          path: asteroid-nav
 
       - name: Get CoMaps and apply the patch
         run: |
           git clone --filter=blob:none --no-checkout https://codeberg.org/comaps/comaps.git
           cd comaps
-          git checkout "$(cat ../asteroid-maps/patches/COMAPS_REVISION)"
+          git checkout "$(cat ../asteroid-nav/patches/COMAPS_REVISION)"
           git submodule update --init --depth 1 3party tools/kothic
-          git apply ../asteroid-maps/patches/comaps.patch
+          git apply ../asteroid-nav/patches/comaps.patch
 
       # Map styles, strings, world maps and map icons. The same steps as on a
       # PC, see docs/DEVELOPMENT.md, in the same container.
       - name: Prepare the map data
         run: |
-          docker build -t asteroid-maps-host -f asteroid-maps/tools/host/Containerfile asteroid-maps/tools/host
-          docker run --rm --user "$(id -u):$(id -g)" -v "$PWD:$PWD" -w "$PWD/asteroid-maps" -e HOME=/tmp -e SKIP_PYTHON_VENV=1 \
-            asteroid-maps-host bash -c '
+          docker build -t asteroid-nav-host -f asteroid-nav/tools/host/Containerfile asteroid-nav/tools/host
+          docker run --rm --user "$(id -u):$(id -g)" -v "$PWD:$PWD" -w "$PWD/asteroid-nav" -e HOME=/tmp -e SKIP_PYTHON_VENV=1 \
+            asteroid-nav-host bash -c '
               set -e
               tools/prepare-data.sh
               cmake -S . -B build/host -G Ninja -DHOST_BUILD=ON -DCMAKE_BUILD_TYPE=Release
@@ -59,7 +59,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ~/sdk-installer
-          key: sdk-${{ env.SDK_FILE }}-${{ hashFiles('asteroid-maps/.github/workflows/build.yml') }}
+          key: sdk-${{ env.SDK_FILE }}-${{ hashFiles('asteroid-nav/.github/workflows/build.yml') }}
 
       - name: Install the SDK
         run: |
@@ -92,18 +92,21 @@ jobs:
         run: |
           . ~/sdk/environment-setup-armv7vehf-neon-*-linux-gnueabi
           export PATH="$HOME/sdk-tools:$PATH"
-          version=$(cat asteroid-maps/patches/COMAPS_VERSION)
+          version=$(cat asteroid-nav/patches/COMAPS_VERSION)
           int_version=$(echo "$version" | sed -E 's/^20([0-9]{2})\.([0-9]{2})\.([0-9]{2}).*/\1\2\3/')
-          cmake -S asteroid-maps -B build -G Ninja \
+          cmake -S asteroid-nav -B build -G Ninja \
             -DCMAKE_TOOLCHAIN_FILE="$CMAKE_TOOLCHAIN_FILE" \
             -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX=/usr \
             -DCOMAPS_DIR="$PWD/comaps" -DOM_VERSION="$version" -DOM_INT_VERSION="$int_version" \
             -DMAKE_IPK=ON
           cmake --build build --parallel 4
           cd build && cpack
+          # The launcher only starts the app when its library is executable.
+          dpkg-deb -c asteroid-nav_*.ipk | grep -E '^-rwxr-xr-x .* \./usr/lib/asteroid-nav\.so$' >/dev/null ||
+            { echo "::error::usr/lib/asteroid-nav.so in the ipk isn't executable"; exit 1; }
 
       # Qt's geoclue plugin, which apps need for a position. It isn't in the
-      # package feed yet, so it's built here and shipped next to Maps. The
+      # package feed yet, so it's built here and shipped next to the app. The
       # version is older than the feed's 1.0-r0, so the feed's replaces it.
       - name: Build the qtpositioning-geoclue plugin
         env:
@@ -141,13 +144,13 @@ jobs:
 
       - uses: actions/upload-artifact@v4
         with:
-          name: asteroid-maps-ipk
+          name: asteroid-nav-ipk
           path: |
-            build/asteroid-maps_*.ipk
+            build/asteroid-nav_*.ipk
             build/qtpositioning-geoclue_*.ipk
 
       - name: Publish a release
         if: startsWith(github.ref, 'refs/tags/v')
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release create "$GITHUB_REF_NAME" build/asteroid-maps_*.ipk build/qtpositioning-geoclue_*.ipk --repo "$GITHUB_REPOSITORY" --generate-notes
+        run: gh release create "$GITHUB_REF_NAME" build/asteroid-nav_*.ipk build/qtpositioning-geoclue_*.ipk --repo "$GITHUB_REPOSITORY" --generate-notes

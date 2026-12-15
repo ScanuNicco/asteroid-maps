@@ -18,7 +18,7 @@ SimulatedPosition * SimulatedPosition::createIfRequested(QObject * parent)
   if (config.isEmpty())
   {
     QFile file(QStandardPaths::writableLocation(QStandardPaths::GenericConfigLocation) +
-               QStringLiteral("/asteroid-maps/simulate"));
+               QStringLiteral("/asteroid-nav/simulate"));
     if (!file.open(QIODevice::ReadOnly))
       return nullptr;
     config = file.readAll().trimmed();

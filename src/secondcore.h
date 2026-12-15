@@ -2,7 +2,7 @@
 #pragma once
 
 /// Keeps the second CPU core on while the app is in use, when AsteroidOS' underclock service turned it off.
-/// Does nothing on watches without that service, or when asteroid-maps.tmpfiles.conf isn't installed.
+/// Does nothing on watches without that service, or when asteroid-nav.tmpfiles.conf isn't installed.
 class SecondCore
 {
 public:

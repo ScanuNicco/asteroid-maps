@@ -13,11 +13,47 @@
 #ifdef HOST_BUILD
 #include <QSurfaceFormat>
 #else
+#include <QDir>
+#include <QFileInfo>
+#include <QStandardPaths>
+
 #include <asteroidapp.h>
 #endif
 
 #include <clocale>
 #include <cstdlib>
+#include <utility>
+
+#ifndef HOST_BUILD
+namespace
+{
+// Before version 0.1.1 the app was called asteroid-maps. This moves its downloaded maps and its settings to where they
+// go now, once, before CoMaps looks for them.
+void MoveFromOldName()
+{
+  QString const data = QStandardPaths::writableLocation(QStandardPaths::GenericDataLocation);
+  QString const config = QStandardPaths::writableLocation(QStandardPaths::GenericConfigLocation);
+  QString const settings = QStringLiteral("%1/%2/%3.conf").arg(config, QCoreApplication::organizationName(),
+                                                               QCoreApplication::applicationName());
+  std::pair<QString, QString> const moves[] = {
+      {data + QStringLiteral("/asteroid-maps/asteroid-maps"),
+       QStandardPaths::writableLocation(QStandardPaths::AppDataLocation)},
+      {config + QStringLiteral("/asteroid-maps/asteroid-maps.conf"), settings},
+  };
+  QDir dir;
+  for (auto const & [from, to] : moves)
+  {
+    if (!QFileInfo::exists(from) || QFileInfo::exists(to))
+      continue;
+    dir.mkpath(QFileInfo(to).absolutePath());
+    if (dir.rename(from, to))
+      dir.rmdir(QFileInfo(from).absolutePath());  // Only if that leaves it empty.
+    else
+      qWarning("Couldn't move %s to %s", qPrintable(from), qPrintable(to));
+  }
+}
+}  // namespace
+#endif
 
 int main(int argc, char * argv[])
 {
@@ -41,6 +77,7 @@ int main(int argc, char * argv[])
   auto * app = AsteroidApp::application(argc, argv);
   auto * view = AsteroidApp::createView();
   QSize const size = app->primaryScreen()->size();
+  MoveFromOldName();
 #endif
 
   // CoMaps takes the language for names from the environment, once. The "C" locale isn't one it knows.
