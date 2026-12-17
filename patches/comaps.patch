@@ -3132,3 +3132,57 @@ index 716993c..771eae5 100644
    if (reader)
    {
      LOG(LDEBUG, ("COUNTRIES: loading bundled", COUNTRIES_FILE));
+diff --git a/qt/qt_common/qtoglcontext.cpp b/qt/qt_common/qtoglcontext.cpp
+index f651725..dce5100 100644
+--- a/qt/qt_common/qtoglcontext.cpp
++++ b/qt/qt_common/qtoglcontext.cpp
+@@ -13,15 +13,33 @@ namespace qt
+ {
+ namespace common
+ {
++namespace
++{
++// Some drivers (Adreno) hand back an ES 3 context when ES 2 is asked for, and
++// the root context then reports version 3. Asking for that version here makes
++// EGL refuse to share with the root, and Qt quietly retries without sharing, so
++// the frame textures would not be visible to the root. Ask for the version the
++// root was really created with: the application's default format.
++void CreateSharedContext(QOpenGLContext & ctx, QOpenGLContext * rootContext)
++{
++  QSurfaceFormat format = rootContext->format();
++  QSurfaceFormat const requested = QSurfaceFormat::defaultFormat();
++  format.setVersion(requested.majorVersion(), requested.minorVersion());
++  ctx.setFormat(format);
++  ctx.setShareContext(rootContext);
++  ctx.create();
++  CHECK(ctx.isValid(), ());
++  if (!QOpenGLContext::areSharing(&ctx, rootContext))
++    LOG(LERROR, ("The OpenGL context doesn't share with the root context, the map won't be drawn"));
++}
++}  // namespace
++
+ QtRenderOGLContext::QtRenderOGLContext(QOpenGLContext * rootContext, QOffscreenSurface * surface)
+   : m_surface(surface)
+   , m_ctx(std::make_unique<QOpenGLContext>())
+   , m_isContextAvailable(false)
+ {
+-  m_ctx->setFormat(rootContext->format());
+-  m_ctx->setShareContext(rootContext);
+-  m_ctx->create();
+-  CHECK(m_ctx->isValid(), ());
++  CreateSharedContext(*m_ctx, rootContext);
+ }
+ 
+ void QtRenderOGLContext::Present()
+@@ -115,10 +133,7 @@ QtUploadOGLContext::QtUploadOGLContext(QOpenGLContext * rootContext, QOffscreenS
+   : m_surface(surface)
+   , m_ctx(std::make_unique<QOpenGLContext>())
+ {
+-  m_ctx->setFormat(rootContext->format());
+-  m_ctx->setShareContext(rootContext);
+-  m_ctx->create();
+-  CHECK(m_ctx->isValid(), ());
++  CreateSharedContext(*m_ctx, rootContext);
+ }
+ 
+ void QtUploadOGLContext::MakeCurrent()

@@ -2,7 +2,7 @@ cmake_minimum_required(VERSION 3.22.1)
 
 project(
 	asteroid-nav
-	VERSION 0.1.1
+	VERSION 0.1.2
 	DESCRIPTION "Offline maps and navigation for AsteroidOS, based on CoMaps"
 	LANGUAGES C CXX
 )
